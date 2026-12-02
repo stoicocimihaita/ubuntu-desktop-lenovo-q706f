@@ -1,0 +1,263 @@
+From: q706f port <noreply@localhost>
+Subject: [PATCH] media: s5k5e9: add a 1296x972 binned mode
+
+Add the 2x2 mode used by the Q706F stock ultrawide at 30 fps. Use
+the stock output size, binning, vertical increment and mode timing
+settings with the existing 19.2 MHz PLL and two-lane RAW10 link setup.
+The 3112-clock line and 2030-line frame give about 30 fps at the
+inferred 189.867 MHz timing clock. Keep the existing 480 MHz link
+frequency menu and the full-resolution probe default.
+
+Save the active pad format and report the shared pre-binning crop
+in sensor coordinates. Reject active format changes during streaming
+so the selected mode and blanking controls agree with the hardware.
+
+Developed with Codex using the stock OFilm register tables and the
+local 7.4-rc3 driver as inputs. Tablet validation is pending.
+
+diff --git a/drivers/media/i2c/s5k5e9.c b/drivers/media/i2c/s5k5e9.c
+index 095880f..9dcc71e 100644
+--- a/drivers/media/i2c/s5k5e9.c
++++ b/drivers/media/i2c/s5k5e9.c
+@@ -35,11 +35,23 @@ struct s5k5e9_mode {
+ 	u32 vts;
+ 	s64 link_freq;
+ 	u32 lane_count;
+-	u32 depth;
++	u32 pixel_rate;
+ 	const struct s5k5e9_reg_list reg_list;
+ 	u32 mbus_code;
+ };
+ 
++static const struct v4l2_rect s5k5e9_native_size = {
++	.width = 2608,
++	.height = 1960,
++};
++
++static const struct v4l2_rect s5k5e9_crop = {
++	.left = 8,
++	.top = 8,
++	.width = 2592,
++	.height = 1944,
++};
++
+ static const struct s5k5e9_reg s5k5e9_regs[] = {
+ 	{0x0100, 0x0000},
+ 	{0x3b45, 0x0001},
+@@ -85,7 +97,8 @@ static const struct s5k5e9_reg s5k5e9_regs[] = {
+ 	{0x3c35, 0x005c},
+ };
+ 
+-static const struct s5k5e9_reg s5k5e9_2592x1944_2lane_regs[] = {
++/* Shared 19.2 MHz clock, two-lane RAW10 and link setup. */
++static const struct s5k5e9_reg s5k5e9_2lane_regs[] = {
+ 	{0x0100, 0x0000},
+ 	{0x0136, 0x0013},
+ 	{0x0137, 0x0033},
+@@ -105,6 +118,9 @@ static const struct s5k5e9_reg s5k5e9_2592x1944_2lane_regs[] = {
+ 	{0x0822, 0x0000},
+ 	{0x0823, 0x0000},
+ 	{0x3929, 0x000f},
++};
++
++static const struct s5k5e9_reg s5k5e9_2592x1944_2lane_regs[] = {
+ 	{0x0344, 0x0000},
+ 	{0x0345, 0x0008},
+ 	{0x0346, 0x0000},
+@@ -136,6 +152,38 @@ static const struct s5k5e9_reg s5k5e9_2592x1944_2lane_regs[] = {
+ 	{0x30ba, 0x0036},
+ };
+ 
++static const struct s5k5e9_reg s5k5e9_1296x972_2lane_regs[] = {
++	{0x0344, 0x0000},
++	{0x0345, 0x0008},
++	{0x0346, 0x0000},
++	{0x0347, 0x0008},
++	{0x0348, 0x000a},
++	{0x0349, 0x0027},
++	{0x034a, 0x0007},
++	{0x034b, 0x009f},
++	{0x034c, 0x0005},
++	{0x034d, 0x0010},
++	{0x034e, 0x0003},
++	{0x034f, 0x00cc},
++	{0x0900, 0x0001},
++	{0x0901, 0x0022},
++	{0x0381, 0x0001},
++	{0x0383, 0x0001},
++	{0x0385, 0x0001},
++	{0x0387, 0x0003},
++	{0x0101, 0x0000},
++	{0x0340, 0x0007},
++	{0x0341, 0x00ee},
++	{0x0342, 0x000c},
++	{0x0343, 0x0028},
++	{0x0200, 0x000b},
++	{0x0201, 0x009c},
++	{0x0202, 0x0007},
++	{0x0203, 0x00ec},
++	{0x30b8, 0x002a},
++	{0x30ba, 0x002e},
++};
++
+ static struct s5k5e9_mode s5k5e9_modes[] = {
+ 	{
+ 		.width = 2592,
+@@ -144,13 +192,28 @@ static struct s5k5e9_mode s5k5e9_modes[] = {
+ 		.vts = 2030,
+ 		.link_freq = 480000000,
+ 		.lane_count = 2,
+-		.depth = 10,
++		.pixel_rate = 192000000,
+ 		.reg_list = {
+ 			.num_of_regs = ARRAY_SIZE(s5k5e9_2592x1944_2lane_regs),
+ 			.regs = s5k5e9_2592x1944_2lane_regs,
+ 		},
+ 		.mbus_code = MEDIA_BUS_FMT_SGRBG10_1X10,
+ 	},
++	{
++		.width = 1296,
++		.height = 972,
++		.hts = 3112,
++		.vts = 2030,
++		.link_freq = 480000000,
++		.lane_count = 2,
++		/* Timing clock inferred from 19.2 MHz / 3 * 89 / 3. */
++		.pixel_rate = 189866667,
++		.reg_list = {
++			.num_of_regs = ARRAY_SIZE(s5k5e9_1296x972_2lane_regs),
++			.regs = s5k5e9_1296x972_2lane_regs,
++		},
++		.mbus_code = MEDIA_BUS_FMT_SGRBG10_1X10,
++	},
+ };
+ 
+ static const char * const s5k5e9_supply_names[] = {
+@@ -171,6 +234,7 @@ struct s5k5e9 {
+ 	struct s5k5e9_mode *cur_mode;
+ 	struct regulator_bulk_data supplies[ARRAY_SIZE(s5k5e9_supply_names)];
+ 	struct gpio_desc *reset_gpio;
++	bool streaming;
+ };
+ 
+ static int s5k5e9_write(struct s5k5e9 *s5k5e9, u16 reg, u16 len, u32 val)
+@@ -243,11 +307,19 @@ static int s5k5e9_start_stream(struct s5k5e9 *s5k5e9,
+ 		.num_of_regs = ARRAY_SIZE(s5k5e9_regs),
+ 		.regs = s5k5e9_regs,
+ 	};
++	const struct s5k5e9_reg_list link_regs = {
++		.num_of_regs = ARRAY_SIZE(s5k5e9_2lane_regs),
++		.regs = s5k5e9_2lane_regs,
++	};
+ 
+ 	ret = s5k5e9_write_reg_list(s5k5e9, &regs);
+ 	if (ret)
+ 		return ret;
+ 
++	ret = s5k5e9_write_reg_list(s5k5e9, &link_regs);
++	if (ret)
++		return ret;
++
+ 	ret = s5k5e9_write_reg_list(s5k5e9, &s5k5e9->cur_mode->reg_list);
+ 	if (ret)
+ 		return ret;
+@@ -283,6 +355,9 @@ static int s5k5e9_s_stream(struct v4l2_subdev *sd, int on)
+ 
+ 	state = v4l2_subdev_lock_and_get_active_state(sd);
+ 
++	if (s5k5e9->streaming == !!on)
++		goto unlock_and_return;
++
+ 	if (on) {
+ 		ret = pm_runtime_resume_and_get(&client->dev);
+ 		if (ret < 0)
+@@ -300,6 +375,8 @@ static int s5k5e9_s_stream(struct v4l2_subdev *sd, int on)
+ 		pm_runtime_put_autosuspend(&client->dev);
+ 	}
+ 
++	s5k5e9->streaming = on;
++
+ unlock_and_return:
+ 	v4l2_subdev_unlock_state(state);
+ 
+@@ -313,10 +390,12 @@ static int s5k5e9_set_fmt(struct v4l2_subdev *sd,
+ {
+ 	struct s5k5e9 *s5k5e9 = to_s5k5e9(sd);
+ 	struct s5k5e9_mode *mode;
+-	u64 pixel_rate;
+ 	u32 v_blank;
+ 	u32 h_blank;
+ 
++	if (fmt->which == V4L2_SUBDEV_FORMAT_ACTIVE && s5k5e9->streaming)
++		return -EBUSY;
++
+ 	mode = v4l2_find_nearest_size(s5k5e9_modes, ARRAY_SIZE(s5k5e9_modes),
+ 					  width, height, fmt->format.width,
+ 					  fmt->format.height);
+@@ -326,12 +405,11 @@ static int s5k5e9_set_fmt(struct v4l2_subdev *sd,
+ 	fmt->format.height = mode->height;
+ 	fmt->format.field = V4L2_FIELD_NONE;
+ 
+-	if (fmt->which == V4L2_SUBDEV_FORMAT_TRY) {
+-		*v4l2_subdev_state_get_format(state, 0) =  fmt->format;
+-	} else {
++	*v4l2_subdev_state_get_format(state, 0) = fmt->format;
++
++	if (fmt->which == V4L2_SUBDEV_FORMAT_ACTIVE) {
+ 		s5k5e9->cur_mode = mode;
+-		pixel_rate = mode->link_freq * 2 * mode->lane_count / mode->depth;
+-		__v4l2_ctrl_s_ctrl_int64(s5k5e9->pixel_rate, pixel_rate);
++		__v4l2_ctrl_s_ctrl_int64(s5k5e9->pixel_rate, mode->pixel_rate);
+ 		/* Update limits and set FPS to default */
+ 		v_blank = mode->vts - mode->height;
+ 		__v4l2_ctrl_modify_range(s5k5e9->vblank, v_blank,
+@@ -351,26 +429,15 @@ static int s5k5e9_get_selection(struct v4l2_subdev *sd,
+ 			  struct v4l2_subdev_state *sd_state,
+ 			  struct v4l2_subdev_selection *sel)
+ {
+-	struct s5k5e9 *s5k5e9 = to_s5k5e9(sd);
+-
+ 	switch (sel->target) {
+-	case V4L2_SEL_TGT_CROP:
+-		sel->r = *v4l2_subdev_state_get_crop(sd_state, sel->pad);
+-		return 0;
+-
+ 	case V4L2_SEL_TGT_NATIVE_SIZE:
+-		sel->r.top = 0;
+-		sel->r.left = 0;
+-		sel->r.width = s5k5e9->cur_mode->width;
+-		sel->r.height = s5k5e9->cur_mode->height;
++		sel->r = s5k5e9_native_size;
+ 		return 0;
+ 
++	case V4L2_SEL_TGT_CROP:
+ 	case V4L2_SEL_TGT_CROP_DEFAULT:
+ 	case V4L2_SEL_TGT_CROP_BOUNDS:
+-		sel->r.top = 0;
+-		sel->r.left = 0;
+-		sel->r.width = s5k5e9->cur_mode->width;
+-		sel->r.height = s5k5e9->cur_mode->height;
++		sel->r = s5k5e9_crop;
+ 		return 0;
+ 	}
+ 
+@@ -566,7 +633,6 @@ static int s5k5e9_init_ctrls(struct s5k5e9 *s5k5e9)
+ 	struct v4l2_fwnode_device_properties props;
+ 	struct v4l2_ctrl *ctrl;
+ 	struct s5k5e9_mode *mode = s5k5e9->cur_mode;
+-	u64 pixel_rate;
+ 	u32 h_blank;
+ 	u32 v_blank;
+ 	u32 exposure_max;
+@@ -585,9 +651,9 @@ static int s5k5e9_init_ctrls(struct s5k5e9 *s5k5e9)
+ 	if (ctrl)
+ 		ctrl->flags |= V4L2_CTRL_FLAG_READ_ONLY;
+ 
+-	pixel_rate = mode->link_freq * 2 * mode->lane_count / mode->depth;
+ 	s5k5e9->pixel_rate = v4l2_ctrl_new_std(handler, NULL, V4L2_CID_PIXEL_RATE,
+-			  0, pixel_rate, 1, pixel_rate);
++					     0, mode->pixel_rate, 1,
++					     mode->pixel_rate);
+ 
+ 	h_blank = mode->hts - mode->width;
+ 	s5k5e9->hblank = v4l2_ctrl_new_std(handler, NULL, V4L2_CID_HBLANK,

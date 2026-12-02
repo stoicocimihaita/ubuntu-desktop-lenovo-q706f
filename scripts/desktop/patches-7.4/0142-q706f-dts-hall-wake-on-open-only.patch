@@ -1,0 +1,30 @@
+From: q706f port
+Subject: [PATCH] arm64: dts: qcom: q706f: wake on cover open only
+
+The hall sensor (SW_LID) is a wakeup source on both edges, so closing the
+folio cover over a suspended tablet wakes it up; GNOME then keeps it awake
+until its idle timeout (seen 24.11.2026: 00:35 "Lid closed" wake, back to
+sleep only at 00:50, ~85 mAh lost). Use wakeup-event-action =
+<EV_ACT_DEASSERTED> as other laptop lid switches do, so only opening the
+cover wakes the system.
+
+---
+--- a/arch/arm64/boot/dts/qcom/sm8250-lenovo-q706f.dts	2026-11-24 20:36:47.611809557 +0200
++++ b/arch/arm64/boot/dts/qcom/sm8250-lenovo-q706f.dts	2026-11-24 20:36:47.618068811 +0200
+@@ -6,6 +6,7 @@
+ /dts-v1/;
+ 
+ #include <dt-bindings/gpio/gpio.h>
++#include <dt-bindings/input/gpio-keys.h>
+ #include <dt-bindings/arm/qcom,ids.h>
+ #include <dt-bindings/media/video-interfaces.h>
+ #include <dt-bindings/pinctrl/qcom,pmic-gpio.h>
+@@ -121,6 +122,8 @@
+ 			linux,code = <SW_LID>;
+ 			linux,can-disable;
+ 			wakeup-source;
++			/* Wake on opening the cover only: closing it must not wake a suspended tablet. */
++			wakeup-event-action = <EV_ACT_DEASSERTED>;
+ 		};
+ 	};
+ 

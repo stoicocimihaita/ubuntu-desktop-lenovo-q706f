@@ -8,3 +8,8 @@ WIFI_OFF_IN_SLEEP=0
 # 0 since 20.11.2026: the kernel releases ath11k_pci across suspend itself (patch 0121,
 # /etc/modprobe.d/q706f-ath11k.conf). Set 1 only with an ath11k_pci without 0121.
 WIFI_UNLOAD_IN_SLEEP=0
+# Disable the USB-C SuperSpeed redriver while asleep when unplugged (1) — sleep-current trial from 30.11.2026.
+REDRIVER_OFF_IN_SLEEP=1
+# Power the QCA6390 Wi-Fi side off while asleep (1) via the PCIe0 pwrctrl teardown (root port wakeup off
+# for the suspend) — sleep-current trial from 1.12.2026. Wi-Fi reconnects a few seconds after wake.
+WIFI_PWROFF_IN_SLEEP=1

@@ -1,0 +1,87 @@
+#!/usr/bin/python3 -I
+"""Lenovo Precision Pen 3: turn its Bluetooth button gestures into actions.
+
+The pen sends HID consumer usages over Bluetooth (stock keylayout Vendor_17ef_Product_612b.kl):
+0x0c0600 one click, 0x0c0601 double click, 0x0c0602 triple click, 0x0c0603 long press,
+0x0c0604 press, 0x0c0605 BT disconnect. Linux maps them to KEY_UNKNOWN; this daemon reads the
+MSC_SCAN value from the "Consumer Control" device and replays an action through uinput:
+  double click -> right mouse click at the pointer (the pen moves the pointer while hovering)
+  long press   -> Print (GNOME screenshot UI)
+One click is left unassigned for now. The pen reconnects often, so the device is re-found in a loop.
+"""
+import fcntl, glob, os, struct, sys, time
+
+EV_SYN, EV_KEY, EV_REL, EV_MSC = 0, 1, 2, 4
+MSC_SCAN, REL_X, REL_Y = 4, 0, 1
+KEY_PRINT, BTN_LEFT, BTN_RIGHT = 99, 0x110, 0x111
+UI_SET_EVBIT, UI_SET_KEYBIT, UI_SET_RELBIT = 0x40045564, 0x40045565, 0x40045566
+UI_DEV_SETUP, UI_DEV_CREATE = 0x405c5503, 0x5501
+EVENT = struct.Struct("llHHi")
+NAME = b"Lenovo Precision Pen 3 Consumer Control"
+
+ACTIONS = {0x0C0603: "print"}  # right click comes from the digitizer button (GNOME stylus setting)
+
+
+def uinput(name, evbits, keys, rels=()):
+    fd = os.open("/dev/uinput", os.O_WRONLY | os.O_NONBLOCK)
+    for ev in evbits:
+        fcntl.ioctl(fd, UI_SET_EVBIT, ev)
+    for k in keys:
+        fcntl.ioctl(fd, UI_SET_KEYBIT, k)
+    for r in rels:
+        fcntl.ioctl(fd, UI_SET_RELBIT, r)
+    # struct uinput_setup: input_id (bustype, vendor, product, version), name[80], ff_effects_max
+    setup = struct.pack("HHHH80sI", 0x06, 0x17EF, 0x612B, 1, name.encode(), 0)
+    fcntl.ioctl(fd, UI_DEV_SETUP, setup)
+    fcntl.ioctl(fd, UI_DEV_CREATE)
+    return fd
+
+
+def emit(fd, etype, code, value):
+    os.write(fd, EVENT.pack(0, 0, etype, code, value))
+
+
+def tap(fd, code):
+    emit(fd, EV_KEY, code, 1); emit(fd, EV_SYN, 0, 0)
+    time.sleep(0.02)
+    emit(fd, EV_KEY, code, 0); emit(fd, EV_SYN, 0, 0)
+
+
+def find_pen():
+    for p in glob.glob("/sys/class/input/event*/device/name"):
+        try:
+            if open(p, "rb").read().strip() == NAME:
+                return "/dev/input/" + p.split("/")[4]
+        except OSError:
+            pass
+    return None
+
+
+def main():
+    mouse = uinput("q706f pen mouse buttons", (EV_KEY, EV_REL), (BTN_LEFT, BTN_RIGHT), (REL_X, REL_Y))
+    keys = uinput("q706f pen keys", (EV_KEY,), (KEY_PRINT,))
+    while True:
+        dev = find_pen()
+        if not dev:
+            time.sleep(2)
+            continue
+        print(f"listening on {dev}", flush=True)
+        try:
+            with open(dev, "rb", buffering=0) as f:
+                while True:
+                    _, _, etype, code, value = EVENT.unpack(f.read(EVENT.size))
+                    if etype != EV_MSC or code != MSC_SCAN:
+                        continue
+                    action = ACTIONS.get(value & 0xFFFFFF)
+                    print(f"usage {value:#08x} -> {action}", flush=True)
+                    if action == "right_click":
+                        tap(mouse, BTN_RIGHT)
+                    elif action == "print":
+                        tap(keys, KEY_PRINT)
+        except OSError as e:
+            print(f"device gone ({e}), waiting", flush=True)
+            time.sleep(1)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

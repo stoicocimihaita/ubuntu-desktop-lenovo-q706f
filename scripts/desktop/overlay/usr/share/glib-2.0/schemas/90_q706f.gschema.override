@@ -67,3 +67,10 @@ dash-max-icon-size=56
 
 [org.gnome.shell.extensions.dash-to-dock:ubuntu]
 dash-max-icon-size=56
+
+# Precision Pen 3: the side button seen by the digitizer (BTN_STYLUS2) does a right click at the pen tip
+# instead of the default middle click (which opened new windows from the dock). Long press over Bluetooth
+# is handled by q706f-pen-buttons (screenshot).
+[org.gnome.desktop.peripherals.tablet.stylus]
+button-action='right'
+secondary-button-action='right'

@@ -1,0 +1,10 @@
+[Unit]
+Description=Lenovo Precision Pen 3 button gestures (double press = right click, long press = screenshot)
+
+[Service]
+ExecStart=/usr/local/sbin/q706f-pen-buttons
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

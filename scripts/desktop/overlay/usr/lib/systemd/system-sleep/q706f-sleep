@@ -12,7 +12,20 @@
 #   thermal sensors (hardware thermal shutdown still works), the Wi-Fi MHI device and the
 #   DSPs. Buttons, cover, RTC, charger/USB-C and touch keep waking the tablet.
 # - Optionally switch Wi-Fi off while asleep (WIFI_OFF_IN_SLEEP, default off).
+# - Power the USB-C SuperSpeed redriver (NB7VPQ904M, i2c 4-0019) down while asleep when nothing is plugged
+#   in (REDRIVER_OFF_IN_SLEEP): mainline leaves it fully enabled (GEN_DEV_SET 0xfb, 4 channels) in the
+#   unplugged "safe" state, the stock kernel disables it in suspend (ssusb-redriver-nb7vpq904m.c). Trial of
+#   30.11.2026; the register is volatile (no persistent chip write).
+# - Optionally power the Wi-Fi chip off while asleep (WIFI_PWROFF_IN_SLEEP, see below).
 BT_OFF_IN_SLEEP=1
+REDRIVER_OFF_IN_SLEEP=0
+REDRIVER_SAVE=/run/q706f-redriver-off-in-sleep
+# Power the QCA6390 Wi-Fi side (WLAN_EN, PMU outputs) off while asleep (WIFI_PWROFF_IN_SLEEP): the PCIe0
+# teardown keeps pwrctrl on when a wakeup-enabled port can signal PME from D3cold (skip_pwrctrl_off), and
+# the root port is wakeup-enabled by default. Disabling its wakeup for the suspend lets pwrctrl power the
+# chip off; it is powered on and re-enumerated at resume (ath11k rebinds). Trial of 1.12.2026.
+WIFI_PWROFF_IN_SLEEP=0
+ROOTPORT=/sys/devices/platform/soc@0/1c00000.pcie/pci0000:00/0000:00:00.0
 WIFI_OFF_IN_SLEEP=0
 # Unload the Wi-Fi driver while asleep (WIFI_UNLOAD_IN_SLEEP): with ath11k loaded, its resume after a
 # CX collapse leaves the SoC unable to collapse again while the ADSP runs (deep-sleep problem B, 19.11.2026).
@@ -25,6 +38,7 @@ WAKE_SAVE=/run/q706f-wake-disabled
 WIFI_MARK=/run/q706f-wifi-off-in-sleep
 UNLOAD_MARK=/run/q706f-wifi-unloaded-in-sleep
 [ -r /etc/default/q706f-sleep ] && . /etc/default/q706f-sleep
+[ "$WIFI_PWROFF_IN_SLEEP" = 1 ] && NOWAKE="$NOWAKE $ROOTPORT"
 BT_MARK=/run/q706f-bt-off-in-sleep
 case "$1" in
   pre)
@@ -46,10 +60,18 @@ case "$1" in
         lsmod | grep -q "^ath11k_pci " || touch $UNLOAD_MARK
       fi
     fi
+    if [ "$REDRIVER_OFF_IN_SLEEP" = 1 ] && [ "$(cat /sys/class/power_supply/pm8150b-charger/online 2>/dev/null)" = 0 ]; then
+      v=$(i2cget -f -y 4 0x19 0x00 2>/dev/null)
+      if [ -n "$v" ] && [ "$v" != 0x00 ] && i2cset -f -y 4 0x19 0x00 0x00 2>/dev/null; then
+        echo "$v" > $REDRIVER_SAVE
+        logger -t q706f-sleep "USB-C redriver off for suspend (was $v)"
+      fi
+    fi
     : > $WAKE_SAVE
     for d in $NOWAKE; do
       [ "$(cat $d/power/wakeup 2>/dev/null)" = enabled ] && echo disabled > $d/power/wakeup && echo $d >> $WAKE_SAVE
     done
+    grep -qx "$ROOTPORT" $WAKE_SAVE && logger -t q706f-sleep "PCIe0 root port wakeup off: Wi-Fi powered off for suspend"
     sleep 1
     # The user asked for the screen (cover opened, power key) after the suspend had
     # already started: q706f-screen-keys left a marker. Wake up again in 2 s.
@@ -58,6 +80,12 @@ case "$1" in
     done 2>/dev/null
     ;;
   post)
+    if [ -e $REDRIVER_SAVE ]; then
+      # Restore only if the driver did not reprogram it meanwhile (a cable plugged in during sleep).
+      v=$(cat $REDRIVER_SAVE); rm -f $REDRIVER_SAVE
+      [ "$(i2cget -f -y 4 0x19 0x00 2>/dev/null)" = 0x00 ] && i2cset -f -y 4 0x19 0x00 "$v" 2>/dev/null
+      logger -t q706f-sleep "USB-C redriver restored: $(i2cget -f -y 4 0x19 0x00 2>/dev/null)"
+    fi
     [ -e $BT_MARK ] && { rm -f $BT_MARK; rfkill unblock bluetooth; }
     if [ -e $UNLOAD_MARK ]; then
       rm -f $UNLOAD_MARK
@@ -66,7 +94,7 @@ case "$1" in
     fi
     # After the reload, so that the new phy is unblocked too.
     [ -e $WIFI_MARK ] && { rm -f $WIFI_MARK; rfkill unblock wlan; }
-    [ -e $WAKE_SAVE ] && { while read -r d; do echo enabled > $d/power/wakeup; done < $WAKE_SAVE; rm -f $WAKE_SAVE; }
+    [ -e $WAKE_SAVE ] && { while read -r d; do [ -e $d/power/wakeup ] && echo enabled > $d/power/wakeup; done < $WAKE_SAVE; rm -f $WAKE_SAVE; }
     [ -e /sys/class/misc/ctn730/enable ] && echo 1 > /sys/class/misc/ctn730/enable
     systemctl start hexagonrpcd.service 2>/dev/null
     systemctl --no-block start iio-sensor-proxy.service 2>/dev/null

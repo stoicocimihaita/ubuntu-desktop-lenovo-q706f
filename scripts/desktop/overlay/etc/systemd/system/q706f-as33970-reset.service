@@ -1,0 +1,16 @@
+[Unit]
+Description=Hold the unused AS33970 microphone DSP in reset (sleep-current trial)
+# The DSP is disabled in DT (mics go through WCD938x) but a board pull-up on its
+# RESET_N (TLMM GPIO22) leaves it running from flash. Its supplies must stay on
+# (unpowered it clamps i2c5, the speaker amp bus), so hold it in reset instead,
+# like the vendor driver does on remove/shutdown. Not a persistent write: stopping
+# the service releases the line and the chip boots again.
+After=sysinit.target
+
+[Service]
+Type=exec
+ExecStart=/usr/bin/gpioset -c gpiochip4 --consumer q706f-as33970-reset 22=0
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target

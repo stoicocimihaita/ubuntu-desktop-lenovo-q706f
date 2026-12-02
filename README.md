@@ -9,7 +9,7 @@ Discussion, questions and test reports: [XDA thread](https://xdaforums.com/t/rom
 
 - **Stage: bring-up.** It runs as the author's daily test system on **one** tablet
   (8 GB / 256 GB, ROW), but it is not a finished product. Treat it as a developer preview.
-- **Kernel:** the author's tablet runs mainline **Linux 7.4-rc3** with the series in
+- **Kernel:** the author's tablet runs mainline **Linux 7.4-rc5** with the series in
   [`scripts/desktop/patches-7.4/`](scripts/desktop/patches-7.4/README)
   (`build-kernel-7.4.sh`). The previous base, upstream **Linux 7.3.4** (kernel.org tarball,
   sha256 pinned) with [`scripts/desktop/patches/`](scripts/desktop/patches/README), is still
@@ -40,6 +40,37 @@ it is no longer maintained.
 | GNOME desktop (dash-to-panel layout) | System Monitor: 8 cores, 8 GB RAM, zram swap |
 | ![About](docs/screenshots/03-about.png) | ![On-screen keyboard](docs/screenshots/04-on-screen-keyboard.png) |
 | Settings → About | On-screen keyboard (GJS OSK) |
+
+## What changed on 2026-12-02 (Linux 7.4-rc5, lower sleep current)
+
+The tablet now runs mainline Linux **7.4-rc5** (`build-kernel-7.4.sh` defaults to rc5;
+`VER=7.4-rc3` or `VER=7.4-rc4` still build, each with its tarball sha256 pinned).
+Results are from one tablet.
+
+- **Sleep current: about 55 mA → 42.5 mA overnight** (13.4 h, measured with the fuel
+  gauge). Two changes, both in the device overlay:
+  - `q706f-as33970-reset.service` holds the unused AS33970 far-field microphone DSP in
+    reset (TLMM GPIO22 low). Its DT node is disabled, but a board pull-up kept the chip
+    running. Its supplies must stay on: unpowered, it holds the i2c bus of the speaker
+    amplifiers low.
+  - The sleep hook (`WIFI_PWROFF_IN_SLEEP=1` in `/etc/default/q706f-sleep`) turns off
+    wakeup on the PCIe0 root port for the suspend, so the PCIe teardown powers the
+    QCA6390 Wi-Fi side off (WLAN_EN low) instead of keeping it on for wake. Wi-Fi comes
+    back by itself on resume.
+  - Also in the hook: the USB-C redriver is powered down in suspend when no cable is
+    connected (`REDRIVER_OFF_IN_SLEEP=1`).
+- **Regulator modes (`0143`, `0144`, trial).** The SMPS rails S1F, S2F, S4A, S5A, S6A,
+  S7C and S8C start in AUTO instead of forced PWM; voltages are unchanged. No problem
+  seen in daily use; its effect on sleep current is still being measured.
+- **Cover (`0142`).** The hall sensor wakes the tablet only when the cover is opened,
+  not when it is closed.
+- **Ultrawide rear camera (`0141`).** S5K5E9 gets a 1296×972 2×2 binned mode.
+- **Pen buttons.** The side button is a right click at the pen tip (GNOME setting);
+  a long press of the button over Bluetooth takes a screenshot (`q706f-pen-buttons`).
+- **Microphones** are the default audio source (WirePlumber rule), not the speaker
+  filter's monitor.
+- `kernel.hung_task_panic` is off again: a slow I/O stall on the loop-mounted root no
+  longer reboots the tablet.
 
 ## Random resets fixed (2026-11-23, patch `0140`)
 
@@ -159,13 +190,13 @@ the effect on the device; "SSH" means it was only verified with commands and log
 | Wi-Fi (QCA6390) | ✅ | 2.4 and 5 GHz; generic board data, regulatory domain from the timezone |
 | Bluetooth | ✅ | BLE HID (the pen); BT audio not tested |
 | Speakers (4× CS35L45) | 🟡 | Confirmed loud and clean on 7.4. **No protection DSP:** the Cirrus protection firmware does not process audio on mainline. Amps at 0 dB (as stock) behind a PipeWire chain: −8 dB, +3 dB @ 220 Hz, 120 Hz high-pass, x42 limiter −9 dBTP; a WirePlumber hook blocks bypassing it |
-| Microphones (WCD938x) | 🟡 | Recording works on 7.1; on 7.3.4 the source is present, quality not judged. Far-field AS33970 array disabled on purpose |
+| Microphones (WCD938x) | 🟡 | Recording works on 7.1; on 7.3.4 the source is present, quality not judged. Far-field AS33970 array disabled on purpose and held in reset (saves sleep current) |
 | Cameras (OV13B10, S5K5E9, OV8856) | 🟡 | All three confirmed in GNOME Camera on 7.4 (soft ISP, GPU debayering, stock colour matrices, autofocus on the main rear). The front sensor can fail its first probe at boot; `q706f-camera-retry.service` rebinds it |
-| Power button, cover (hall sensor) | ✅ | Both wake the tablet from s2idle |
+| Power button, cover (hall sensor) | ✅ | Both wake the tablet from s2idle; the cover only when opened (`0142`) |
 | Volume buttons, vibration, flashlight | ❔ | Not tested; flash LED now exposed (`white:flash`), not tested |
 | Battery gauge | ✅ | bq27541: level, voltage, current, temperature; charge limit 4.25 V |
 | Charging | 🟡 | **9 V USB-PD confirmed on 7.4** (`0116` + `0138`): 9 V/3 A contract, about 4 A into the battery. No 45 W charging (the SMB1396 charge pumps have no mainline driver). Thermal charging limits (`0110`) not tested hot |
-| Suspend (s2idle) | ✅ | Enter/wake works (power button, cover). Deep sleep (CXSD) on every suspend with `0118` + `0121`: about 52 mA overnight (7.3.4), 55 mA (7.4). Low-power switches `0130`–`0137` on by default since 23.11; overnight figure pending. Bluetooth is off in suspend |
+| Suspend (s2idle) | ✅ | Enter/wake works (power button, cover). Deep sleep (CXSD) on every suspend with `0118` + `0121`: about 52 mA overnight (7.3.4), 55 mA (7.4). Low-power switches `0130`–`0137` on by default since 23.11 (no measurable gain). **42.5 mA overnight on 7.4-rc5** with the AS33970 held in reset and the Wi-Fi side powered off in suspend. Bluetooth is off in suspend |
 | USB gadget (NCM + SSH) | ✅ | Fixed address `172.16.42.1` for development and recovery |
 | USB OTG, DisplayPort alt mode, microSD, USB-C audio | ❔ | Not tested |
 | Fingerprint reader (Goodix, in QSEE) | ❌ | Experimental QSEECOM TEE series in `scripts/desktop/patches-fp/`; not part of the normal build |

@@ -23,3 +23,12 @@ The ath11k IRQ balance fix e56c9d429ba0 (evaluated and not needed on 7.3.4) is a
 v7.4-rc3, together with the regression it fixes.
 
 *.pending / *.debug / *.needs-approval / *.rejected files of ../patches/ are not ported.
+
+Added after the rc3 port (7.4 only):
+    0139 q706f GPU DDR votes and ACD
+    0140 sm8250 fastrpc ADSP remote heap no-map (the random-reset fix)
+    0141 s5k5e9 1296x972 2x2 binned mode
+    0142 q706f hall sensor wakes on cover open only
+    0143 q706f S8C regulator in AUTO mode (sleep-current trial)
+    0144 q706f remaining SMPS rails in AUTO mode (sleep-current trial)
+The build default is now v7.4-rc5 (VER=7.4-rc3 / 7.4-rc4 still selectable).

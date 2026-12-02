@@ -4,7 +4,7 @@
 # with `fastboot boot` and, after the owner's explicit OK, flashed to boot_a.
 # 7.4-rc3 variant: kernel from out/desktop/kernel-7.4 (build-kernel-7.4.sh), own initramfs
 # work dir, so it never touches the 7.3.4 files. busybox / e2fsck.static are shared (read only).
-# Output: out/desktop/${OUT_NAME:-ubuntu-boot-7.4rc3-<date>.img}
+# Output: out/desktop/${OUT_NAME:-ubuntu-boot-${VTAG:-7.4rc5}-<date>.img}
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 # KDIR= overrides the kernel output dir (Image.gz, DTB, modules/), e.g. a debug build.
@@ -47,7 +47,7 @@ cp -a "$FW"/goodix_*.bin "$W/lib/firmware/"
 # clk_ignore_unused pd_ignore_unused are no longer needed (B3af runs without them since
 # 14.11.2026); DEBUG_CMDLINE="clk_ignore_unused pd_ignore_unused" brings them back for a test.
 CMDLINE="console=tty0 ${DEBUG_CMDLINE:+$DEBUG_CMDLINE }loglevel=7 rdinit=/init ${EXTRA_CMDLINE-q706f.rootimg=ubuntu-desktop.img}"
-NAME="${OUT_NAME:-ubuntu-boot-7.4rc3-$(date +%Y%m%d).img}"
+NAME="${OUT_NAME:-ubuntu-boot-${VTAG:-7.4rc5}-$(date +%Y%m%d).img}"
 # Header v0 with the DTB appended to Image.gz, like pmOS device-lenovo-q706f.
 # The Lenovo ABL refuses a mainline DTB passed in the header-v2 dtb field
 # (it stays in fastboot after "Booting OKAY").

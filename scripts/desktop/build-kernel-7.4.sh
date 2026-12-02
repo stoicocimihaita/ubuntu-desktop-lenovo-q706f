@@ -1,26 +1,33 @@
 #!/usr/bin/env bash
-# Build the q706f kernel on Linux 7.4-rc3: torvalds tag tarball + scripts/desktop/patches-7.4/*.patch.
+# Build the q706f kernel on Linux 7.4-rcN (default rc5; VER=7.4-rc3 for the previous one): torvalds tag tarball + scripts/desktop/patches-7.4/*.patch.
 # Usage: scripts/desktop/build-kernel-7.4.sh
 # Separate from the 7.3.4 flow (build-kernel.sh): own source tree, patch dir and output dir,
 # so both can be built side by side.
 # Source: the git.kernel.org tag tarball (sha256 pinned below) extracted to
-#         sources/linux-desktop-7.4rc3 and patched in file-name order with zero fuzz. The tree
+#         sources/linux-desktop-<VTAG> and patched in file-name order with zero fuzz. The tree
 #         is recreated whenever the version or any patch changes. Only *.patch is applied.
 # Output: out/desktop/kernel-7.4/{Image.gz,sm8250-lenovo-q706f.dtb,modules/,config}
 #         + the out-of-tree modules from scripts/desktop/modules/*/ (built in a copy under
 #         out/desktop/kernel-7.4/extmod/, so the source dirs stay clean), depmod done
-#         + out/desktop/modules-7.4rc3-<date>.tgz (lib/modules/<release>/...).
+#         + out/desktop/modules-<VTAG>-<date>.tgz (lib/modules/<release>/...).
 # Writes nothing to the tablet.
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-VER=7.4-rc3
+VER="${VER:-7.4-rc5}"
 TARBALL="linux-$VER.tar.gz"
-# git.kernel.org generates tag tarballs on demand; this is the sha256 of the copy fetched on
-# 2026-11-22 (no signed checksum list exists for -rc tarballs).
-TARBALL_SHA256=95c0eb4a051dd09983d6b7887bdd9d323559fccda163c627d398c0547b89f961
+# git.kernel.org generates tag tarballs on demand; these are the sha256 of the copies fetched
+# (no signed checksum list exists for -rc tarballs). rc4 (2026-11-24) was also checked file by
+# file against `git archive` of the signed v7.4-rc4 tag.
+case "$VER" in
+  7.4-rc3) TARBALL_SHA256=95c0eb4a051dd09983d6b7887bdd9d323559fccda163c627d398c0547b89f961 ;;
+  7.4-rc4) TARBALL_SHA256=9f13091e6dd2d3576ad86e0c42ffa76b9993805a3f3a00f06981b242ea48aef9 ;;
+  7.4-rc5) TARBALL_SHA256=f0571c1b8c3d456aba382c78b3e797ff586532074f06a4650bf4a5347c490899 ;;
+  *) echo "unknown VER $VER: add its tarball sha256" >&2; exit 1 ;;
+esac
+VTAG="${VER//-/}"
 TARBALL_URL="https://git.kernel.org/torvalds/t/$TARBALL"
 DL="$ROOT/out/desktop/dl"
-SRC="$ROOT/sources/linux-desktop-7.4rc3"
+SRC="$ROOT/sources/linux-desktop-$VTAG"
 OUT="$ROOT/out/desktop/kernel-7.4"
 PATCHES="$ROOT/scripts/desktop/patches-7.4"
 FRAGS="q706f-desktop.config q706f-7.3-renames.config q706f-7.3.4-extra.config q706f-7.4-renames.config"
@@ -50,8 +57,9 @@ if [ "$(cat "$SRC/.rev" 2>/dev/null)" != "$stamp" ]; then
 fi
 mkdir -p "$OUT/build"
 
-"$ROOT/scripts/dev-shell.sh" bash -euc '
-  cd /work/sources/linux-desktop-7.4rc3
+"$ROOT/scripts/dev-shell.sh" env VTAG="$VTAG" bash -euc '
+  S=/work/sources/linux-desktop-$VTAG
+  cd $S
   D=/work/scripts/desktop
   O=/work/out/desktop/kernel-7.4
   B=$O/build
@@ -85,7 +93,7 @@ mkdir -p "$OUT/build"
     rm -rf $O/extmod/$n; mkdir -p $O/extmod; cp -r $m $O/extmod/$n
     find $O/extmod/$n \( -name "*.ko" -o -name "*.o" -o -name "*.mod*" -o -name ".*.cmd" \
       -o -name Module.symvers -o -name modules.order \) -delete
-    make -s -C /work/sources/linux-desktop-7.4rc3 O=$B ARCH=arm64 \
+    make -s -C $S O=$B ARCH=arm64 \
       CROSS_COMPILE=aarch64-linux-gnu- LOCALVERSION= M=$O/extmod/$n modules
     mkdir -p $O/modules/lib/modules/$R/extra
     cp $O/extmod/$n/*.ko $O/modules/lib/modules/$R/extra/
@@ -96,7 +104,7 @@ mkdir -p "$OUT/build"
   depmod -b $O/modules $R
 '
 REL=$(cat "$OUT/build/include/config/kernel.release")
-TGZ="$ROOT/out/desktop/modules-7.4rc3-$(date +%Y%m%d).tgz"
+TGZ="$ROOT/out/desktop/modules-$VTAG-$(date +%Y%m%d).tgz"
 tar -C "$OUT/modules" --owner=0 --group=0 -czf "$TGZ" "lib/modules/$REL"
 echo "kernel $REL (upstream v$VER + $(ls "$PATCHES"/*.patch | wc -l) patches)"
 ls -la "$OUT"/Image.gz "$OUT"/sm8250-lenovo-q706f.dtb "$TGZ"
