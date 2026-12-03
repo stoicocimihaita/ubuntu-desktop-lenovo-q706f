@@ -41,6 +41,27 @@ it is no longer maintained.
 | ![About](docs/screenshots/03-about.png) | ![On-screen keyboard](docs/screenshots/04-on-screen-keyboard.png) |
 | Settings → About | On-screen keyboard (GJS OSK) |
 
+## Sleep current update (2026-12-03): 27 mA over 24 hours
+
+Measured on one tablet, unplugged, cover closed, one uninterrupted 24.2 h suspend on
+7.4-rc5: **27.1 mA** (656 mAh by the fuel gauge; the battery percentage drop gives the same
+figure). The night before it was 42.5 mA. Two changes since then, measured together:
+
+- `0144`: the remaining SMPS rails start in AUTO instead of forced PWM.
+- The panel low-power switch (`panel_samsung_amsa26zp01.power_off_on_unprepare`, `0135`)
+  is now the only one of the eight `0130`–`0137` switches turned on at boot
+  (`/etc/default/q706f-lpm`). All eight together used more power (66 mA vs 57 mA).
+
+New and not yet measured overnight: the sleep hook now also powers the pogo keyboard
+connector off (`POGO_OFF_IN_SLEEP=1`, the L10C 3.0 V rail). Its two i2c-hid endpoints
+are wakeup-enabled, so they stayed powered through every suspend, even with no keyboard
+attached. With this option a key press no longer wakes the tablet; the cover and the
+power button still do.
+
+Known: after a resume the kernel logs `dwc3 a600000.usb: failed to resume: error -16`.
+USB works again as soon as a cable or device is plugged in; only a device left plugged
+in across the suspend stays dead until it is replugged.
+
 ## What changed on 2026-12-02 (Linux 7.4-rc5, lower sleep current)
 
 The tablet now runs mainline Linux **7.4-rc5** (`build-kernel-7.4.sh` defaults to rc5;
@@ -196,7 +217,7 @@ the effect on the device; "SSH" means it was only verified with commands and log
 | Volume buttons, vibration, flashlight | ❔ | Not tested; flash LED now exposed (`white:flash`), not tested |
 | Battery gauge | ✅ | bq27541: level, voltage, current, temperature; charge limit 4.25 V |
 | Charging | 🟡 | **9 V USB-PD confirmed on 7.4** (`0116` + `0138`): 9 V/3 A contract, about 4 A into the battery. No 45 W charging (the SMB1396 charge pumps have no mainline driver). Thermal charging limits (`0110`) not tested hot |
-| Suspend (s2idle) | ✅ | Enter/wake works (power button, cover). Deep sleep (CXSD) on every suspend with `0118` + `0121`: about 52 mA overnight (7.3.4), 55 mA (7.4). Low-power switches `0130`–`0137` on by default since 23.11 (no measurable gain). **42.5 mA overnight on 7.4-rc5** with the AS33970 held in reset and the Wi-Fi side powered off in suspend. Bluetooth is off in suspend |
+| Suspend (s2idle) | ✅ | Enter/wake works (power button, cover). Deep sleep (CXSD) on every suspend with `0118` + `0121`: about 52 mA overnight (7.3.4), 55 mA (7.4). Of the low-power switches `0130`–`0137` only the panel one is on at boot. **42.5 mA overnight on 7.4-rc5** with the AS33970 held in reset and the Wi-Fi side powered off in suspend; **27.1 mA over 24 h** with `0144` and the panel switch. Bluetooth is off in suspend |
 | USB gadget (NCM + SSH) | ✅ | Fixed address `172.16.42.1` for development and recovery |
 | USB OTG, DisplayPort alt mode, microSD, USB-C audio | ❔ | Not tested |
 | Fingerprint reader (Goodix, in QSEE) | ❌ | Experimental QSEECOM TEE series in `scripts/desktop/patches-fp/`; not part of the normal build |

@@ -26,6 +26,12 @@ REDRIVER_SAVE=/run/q706f-redriver-off-in-sleep
 # chip off; it is powered on and re-enumerated at resume (ath11k rebinds). Trial of 1.12.2026.
 WIFI_PWROFF_IN_SLEEP=0
 ROOTPORT=/sys/devices/platform/soc@0/1c00000.pcie/pci0000:00/0000:00:00.0
+# Power the pogo keyboard dock (i2c-hid 3-0061 keyboard, 9-0060 touchpad, L10C 3.0 V) off while asleep
+# (POGO_OFF_IN_SLEEP): i2c-hid keeps a wakeup-enabled device powered through suspend, so L10C and the
+# dock stay on all night. With wakeup off for the suspend it powers them down; keys no longer wake the
+# tablet (cover and power button still do). Trial of 3.12.2026.
+POGO_OFF_IN_SLEEP=0
+POGO="/sys/bus/i2c/devices/3-0061 /sys/bus/i2c/devices/9-0060"
 WIFI_OFF_IN_SLEEP=0
 # Unload the Wi-Fi driver while asleep (WIFI_UNLOAD_IN_SLEEP): with ath11k loaded, its resume after a
 # CX collapse leaves the SoC unable to collapse again while the ADSP runs (deep-sleep problem B, 19.11.2026).
@@ -39,6 +45,7 @@ WIFI_MARK=/run/q706f-wifi-off-in-sleep
 UNLOAD_MARK=/run/q706f-wifi-unloaded-in-sleep
 [ -r /etc/default/q706f-sleep ] && . /etc/default/q706f-sleep
 [ "$WIFI_PWROFF_IN_SLEEP" = 1 ] && NOWAKE="$NOWAKE $ROOTPORT"
+[ "$POGO_OFF_IN_SLEEP" = 1 ] && NOWAKE="$NOWAKE $POGO"
 BT_MARK=/run/q706f-bt-off-in-sleep
 case "$1" in
   pre)
@@ -71,6 +78,7 @@ case "$1" in
     for d in $NOWAKE; do
       [ "$(cat $d/power/wakeup 2>/dev/null)" = enabled ] && echo disabled > $d/power/wakeup && echo $d >> $WAKE_SAVE
     done
+    grep -q "3-0061" $WAKE_SAVE && logger -t q706f-sleep "pogo dock wakeup off: keyboard powered off for suspend"
     grep -qx "$ROOTPORT" $WAKE_SAVE && logger -t q706f-sleep "PCIe0 root port wakeup off: Wi-Fi powered off for suspend"
     sleep 1
     # The user asked for the screen (cover opened, power key) after the suspend had

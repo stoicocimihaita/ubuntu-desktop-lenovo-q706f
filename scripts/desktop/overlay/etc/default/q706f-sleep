@@ -13,3 +13,5 @@ REDRIVER_OFF_IN_SLEEP=1
 # Power the QCA6390 Wi-Fi side off while asleep (1) via the PCIe0 pwrctrl teardown (root port wakeup off
 # for the suspend) — sleep-current trial from 1.12.2026. Wi-Fi reconnects a few seconds after wake.
 WIFI_PWROFF_IN_SLEEP=1
+# Power the pogo keyboard dock off while asleep (1); keys then no longer wake the tablet — trial from 3.12.2026.
+POGO_OFF_IN_SLEEP=1
