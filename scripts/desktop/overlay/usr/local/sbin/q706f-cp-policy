@@ -1,0 +1,244 @@
+#!/usr/bin/python3 -I
+# q706f-cp-policy: USB-PD PPS policy for the two SMB1396 divide-by-2 charge
+# pumps of the Lenovo Tab P12 Pro (our own implementation of what the stock
+# vendor daemon does, from docs/smb1396-port/HVDCP_OPTI-RE.md).
+#
+# The pumps put Vbus/2 straight on the battery, so Vbus must track 2 x VBAT
+# closely. With a PPS source the policy:
+#   1. switches TCPM to PPS (tcpm-source-psy online=2),
+#   2. starts at Vbus = 2 x VBAT + 600 mV (20 mV steps), adapter current 2 A,
+#   3. enables the pump at ILIM_START,
+#   4. every LOOP_S: window under-voltage -> Vbus +20 mV, window over-voltage
+#      or the pump's ILIM flag -> Vbus -20 mV; battery current below target
+#      and cool -> ILIM/adapter current +200 mA, above target +100 mA -> -200 mA,
+#   5. re-sends the PPS request at least every 9 s (sources drop PPS after
+#      ~15 s without a request),
+#   6. stops (pump off, TCPM back to fixed PDOs) on unplug, loss of PPS, pump
+#      fault, battery >= CUTOFF_SOC, battery temperature outside the window,
+#      or SIGTERM.
+#
+# Default is a dry run that only prints what it would do. Actuation needs
+# --enable and the driver's own gate (qcom_smb1396_cp allow_enable=1).
+# Thermal: battery > HOT_C -> -100 mA every 5 s; > STOP_C -> stop.
+
+import argparse, glob, os, signal, sys, time
+
+CP = '/sys/class/power_supply/smb1396-cp'
+BAT = '/sys/class/power_supply/bq27541-0'
+TCPM_GLOB = '/sys/class/power_supply/tcpm-source-psy-*'
+
+VSTEP_UV = 20000
+VBUS_START_MARGIN_UV = 600000      # stock: 2 x VPH + 600 mV
+VBUS_MAX_MARGIN_UV = 1200000       # stock: up to 2 x Vfloat + 1200 mV
+VFLOAT_UV = 4250000                # our FV (pm8150b-charger constant_charge_voltage, 4.25 V)
+ADAPTER_START_UA = 2000000         # stock: 2 A
+ILIM_START_UA = 1000000            # ours: start low (stock minimum 750 mA)
+ILIM_STEP_UA = 200000              # stock: +200 mA per second while cool
+ILIM_MAX_UA = 2000000              # ours for the first tests (driver caps too)
+IBAT_TARGET_UA = 4000000           # total battery current target (main + pump)
+IBAT_OVER_UA = 100000              # stock: correct above target + 100 mA
+CUTOFF_SOC = 85                    # stock qcom,max-cutoff-soc
+TEMP_MIN_C, HOT_C, STOP_C = 15.0, 42.0, 45.0
+LOOP_S = 1.0
+KEEPALIVE_S = 9.0
+
+running = True
+
+
+def rd(path, default=None):
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except OSError:
+        return default
+
+
+def rdi(path, default=0):
+    v = rd(path)
+    try:
+        return int(v)
+    except (TypeError, ValueError):
+        return default
+
+
+def status(path):
+    out = {}
+    for line in (rd(path, '') or '').splitlines():
+        k, _, v = line.partition('=')
+        out[k] = v
+    return out
+
+
+class Policy:
+    def __init__(self, enable):
+        self.enable = enable
+        self.tcpm = (sorted(glob.glob(TCPM_GLOB)) or [None])[0]
+        self.vbus = 0
+        self.adapter_ua = ADAPTER_START_UA
+        self.ilim = ILIM_START_UA
+        self.active = False
+        self.last_req = 0.0
+        self.last_hot = 0.0
+
+    def log(self, msg):
+        print(('' if self.enable else '[dry-run] ') + msg, flush=True)
+
+    def wr(self, path, value):
+        self.log('write %s = %s' % (path, value))
+        if not self.enable:
+            return True
+        try:
+            with open(path, 'w') as f:
+                f.write(str(value))
+            return True
+        except OSError as e:
+            self.log('  failed: %s' % e)
+            return False
+
+    def battery(self):
+        return (rdi(BAT + '/voltage_now'), rdi(BAT + '/current_now'),
+                rdi(BAT + '/capacity'), rdi(BAT + '/temp') / 10.0)
+
+    def pps_possible(self):
+        if not self.tcpm or rd(self.tcpm + '/online', '0') == '0':
+            return False
+        # TCPM marks a source with a PPS APDO as usb_type [PD_PPS...]
+        sel = (rd(self.tcpm + '/usb_type', '') or '')
+        return '[PD_PPS]' in sel or '[PD_PPS_SPR_AVS]' in sel
+
+    def request(self):
+        ok = self.wr(self.tcpm + '/voltage_now', self.vbus) and \
+             self.wr(self.tcpm + '/current_now', self.adapter_ua)
+        self.last_req = time.monotonic()
+        return ok
+
+    def veto(self):
+        vbat, ibat, soc, temp = self.battery()
+        if soc >= CUTOFF_SOC:
+            return 'battery at %d %%' % soc
+        if temp < TEMP_MIN_C or temp >= STOP_C:
+            return 'battery temperature %.1f C' % temp
+        return None
+
+    def start(self):
+        why = self.veto()
+        if why:
+            return False
+        vbat = self.battery()[0]
+        self.vbus = (2 * vbat + VBUS_START_MARGIN_UV) // VSTEP_UV * VSTEP_UV + VSTEP_UV
+        self.adapter_ua = ADAPTER_START_UA
+        self.ilim = ILIM_START_UA
+        self.log('PPS source: start, VBAT %d mV -> Vbus %d mV, %d mA'
+                 % (vbat // 1000, self.vbus // 1000, self.adapter_ua // 1000))
+        if not self.wr(self.tcpm + '/online', 2):
+            return False
+        if not self.request():
+            self.stop('PPS request refused')
+            return False
+        time.sleep(0.3)
+        self.wr(CP + '/input_current_limit', self.ilim)
+        if not self.wr(CP + '/online', 1):
+            self.stop('pump refused to start')
+            return False
+        self.active = True
+        return True
+
+    def stop(self, why):
+        self.log('stop: %s' % why)
+        self.wr(CP + '/online', 0)
+        if self.tcpm and rd(self.tcpm + '/online', '0') != '0':
+            self.wr(self.tcpm + '/online', 1)
+        self.active = False
+
+    def step(self):
+        now = time.monotonic()
+        if self.tcpm is None or rd(self.tcpm + '/online', '0') == '0':
+            return self.stop('unplugged')
+        if rd(self.tcpm + '/online') != '2' and self.enable:
+            return self.stop('PPS contract lost')
+        st = status(CP + '/pump_status')
+        if self.enable and st.get('enabled') != '1':
+            return self.stop('pump switched off (%s)' % st.get('off_reason'))
+        why = self.veto()
+        if why:
+            return self.stop(why)
+
+        vbat, ibat, soc, temp = self.battery()
+        vmax = 2 * VFLOAT_UV + VBUS_MAX_MARGIN_UV
+        changed = False
+
+        # Voltage: keep Vbus/2 just above VBAT (pump window flags)
+        if st.get('win_ov') == '1' or st.get('ilim') == '1':
+            self.vbus -= VSTEP_UV
+            changed = True
+        elif st.get('win_uv') == '1' and self.vbus + VSTEP_UV <= vmax:
+            self.vbus += VSTEP_UV
+            changed = True
+
+        # Current: track the battery current target
+        hot = temp >= HOT_C
+        if hot and now - self.last_hot >= 5:
+            self.ilim = max(ILIM_START_UA, self.ilim - 100000)
+            self.last_hot = now
+            changed = True
+        elif ibat > IBAT_TARGET_UA + IBAT_OVER_UA:
+            self.ilim = max(ILIM_START_UA, self.ilim - ILIM_STEP_UA)
+            changed = True
+        elif not hot and ibat < IBAT_TARGET_UA and st.get('ilim') != '1' \
+                and self.ilim + ILIM_STEP_UA <= ILIM_MAX_UA:
+            self.ilim += ILIM_STEP_UA
+            changed = True
+        self.adapter_ua = max(ADAPTER_START_UA, self.ilim + 500000)
+
+        self.log('VBAT %d mV IBAT %d mA SOC %d %% T %.1f C | Vbus %d mV ILIM %d mA | %s'
+                 % (vbat // 1000, ibat // 1000, soc, temp, self.vbus // 1000,
+                    self.ilim // 1000,
+                    ' '.join('%s=%s' % kv for kv in st.items() if kv[0] != 'off_reason')))
+        if changed:
+            self.wr(CP + '/input_current_limit', self.ilim)
+        if changed or now - self.last_req >= KEEPALIVE_S:
+            if not self.request():
+                return self.stop('PPS request failed')
+
+    def run(self):
+        self.log('q706f-cp-policy: %s' % ('ENABLED' if self.enable else 'dry run'))
+        while running:
+            if not self.active:
+                if self.pps_possible():
+                    self.start()
+            else:
+                self.step()
+            time.sleep(LOOP_S)
+        if self.active:
+            self.stop('exiting')
+
+
+def main():
+    global running
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--enable', action='store_true',
+                    help='actually write (default: dry run)')
+    ap.add_argument('--once', action='store_true', help='one pass, then exit')
+    args = ap.parse_args()
+
+    def term(*_):
+        global running
+        running = False
+    signal.signal(signal.SIGTERM, term)
+    signal.signal(signal.SIGINT, term)
+
+    if not os.path.isdir(CP):
+        print('no %s (qcom_smb1396_cp not bound)' % CP)
+        return 1
+    p = Policy(args.enable)
+    if args.once:
+        p.log('PPS possible: %s (tcpm %s)' % (p.pps_possible(), p.tcpm))
+        p.log('battery veto: %s' % p.veto())
+        p.log('pump status: %s' % status(CP + '/pump_status'))
+        return 0
+    p.run()
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

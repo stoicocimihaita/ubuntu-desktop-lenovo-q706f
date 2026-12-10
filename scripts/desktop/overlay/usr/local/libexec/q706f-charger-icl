@@ -5,10 +5,16 @@
 # (tested 15.11.2026 with an OPPO VCA5JAEH, 5 V 2 A: 1.98 A in, VBUS 4.87 V stable,
 # battery current 1.03 -> 1.50 A). AICL stays enabled and lowers the limit by itself if
 # a weaker charger's voltage starts to collapse.
-# Only DCP-class sources at exactly 1.5 A are touched; SDP/CDP/Type-C/PD are left alone.
+# Only DCP-class sources at 0.5 A or 1.5 A are touched; SDP/CDP/Type-C/PD are left alone.
+# 0.5 A: Quick Charge 3.0 wall chargers (tested 10.12.2026) finish APSD several seconds after
+# plug-in (HVDCP check), after the driver already set the SDP default; at 2 A one drew 1.98 A,
+# VBUS 4.48 V stable, battery +1.4 A.
 P=/sys/class/power_supply/pm8150b-charger
-LIMIT=2000000
+# 3 A like stock (smb5-lib DCP_CURRENT_UA, AICL lowers it on weaker chargers). 10.12.2026, QC 3.0
+# charger with a good A-C cable: 2.98 A in at 4.62 V stable, battery +2.5 A (2 A: +1.6 A).
+LIMIT=3000000
 [ "$(cat $P/online 2>/dev/null)" = 1 ] || exit 0
 grep -q '\[DCP\]' $P/usb_type 2>/dev/null || exit 0
-[ "$(cat $P/current_max 2>/dev/null)" = 1500000 ] || exit 0
-echo $LIMIT > $P/current_max && echo "q706f-charger-icl: input limit 1.5 A -> 2.0 A (DCP/proprietary charger)"
+cur=$(cat $P/current_max 2>/dev/null)
+case "$cur" in 500000|1500000) ;; *) exit 0 ;; esac
+echo $LIMIT > $P/current_max && echo "q706f-charger-icl: input limit $cur uA -> 3.0 A (DCP/proprietary charger)"

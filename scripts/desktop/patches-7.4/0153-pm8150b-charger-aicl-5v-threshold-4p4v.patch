@@ -1,0 +1,38 @@
+From: Stoicoci Mihaita <stoicocimihaita@users.noreply.github.com>
+Subject: [PATCH] power: supply: pm8150b-charger: 5 V AICL threshold 4.4 V like stock
+
+The vendor driver sets USBIN_5V_AICL_THRESHOLD to 4.4 V
+(qpnp-smb5.c, aicl_5v_threshold_mv = 4400); we left the hardware default
+0 = 4.0 V (read back on 10.12.2026). Match stock, so that AICL lowers the
+input current before VBUS sags below 4.4 V on weak 5 V chargers/cables.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+--- a/drivers/power/supply/qcom_pm8150b_charger.c
++++ b/drivers/power/supply/qcom_pm8150b_charger.c
+@@ -180,6 +180,9 @@
+ #define USBIN_IN_COLLAPSE_GF_SEL_MASK		GENMASK(1, 0)
+ 
+ #define USBIN_ICL_OPTIONS			0x366
++#define USBIN_5V_AICL_THRESHOLD		0x381
++#define USBIN_5V_AICL_THRESHOLD_MASK		GENMASK(2, 0)
++#define USBIN_5V_AICL_THRESHOLD_4P4V		4	/* 4.0 V + 4 * 100 mV */
+ #define CFG_USB3P0_SEL_BIT			BIT(2)
+ #define USB51_MODE_BIT				BIT(1)
+ #define USBIN_MODE_CHG_BIT			BIT(0)
+@@ -1326,6 +1329,15 @@
+ 	{ .addr = USBIN_LOAD_CFG,
+ 	  .mask = ICL_OVERRIDE_AFTER_APSD_BIT,
+ 	  .val = ICL_OVERRIDE_AFTER_APSD_BIT },
++	/*
++	 * Back the input current off when VBUS falls below 4.4 V on a 5 V
++	 * source, as the vendor driver does (aicl_5v_threshold_mv = 4400).
++	 * The hardware default is 4.0 V, which lets a weak charger or cable
++	 * sag much further before AICL reacts.
++	 */
++	{ .addr = USBIN_5V_AICL_THRESHOLD,
++	  .mask = USBIN_5V_AICL_THRESHOLD_MASK,
++	  .val = USBIN_5V_AICL_THRESHOLD_4P4V },
+ 	/* Disable watchdog */
+ 	{ .addr = SNARL_BARK_BITE_WD_CFG, .mask = 0xff, .val = 0 },
+ 	{ .addr = WD_CFG,

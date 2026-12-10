@@ -41,6 +41,25 @@ it is no longer maintained.
 | ![About](docs/screenshots/03-about.png) | ![On-screen keyboard](docs/screenshots/04-on-screen-keyboard.png) |
 | Settings → About | On-screen keyboard (GJS OSK) |
 
+## Charging and touchpad follow-up (2026-12-10, later)
+
+From one tablet, Linux 7.4-rc6.
+
+- **5 V wall chargers:** `q706f-charger-icl` now sets 3 A, as stock does, for chargers detected as DCP or
+  "proprietary", and also catches Quick Charge chargers that finish detection late (they were left at 0.5 A,
+  so the battery drained while plugged in). A Quick Charge 3.0 charger with a good A-to-C cable:
+  2.98 A in at 4.62 V, battery +2.5 A. `0153` sets the 5 V AICL threshold to 4.4 V like stock (it was the
+  hardware default 4.0 V).
+- **Quick Charge 9 V:** not available with that charger. The PMIC classifies it as a proprietary charger,
+  so HVDCP is never negotiated (tested with a patch that stays unpublished). USB-PD 9 V works as before.
+- **Keyboard touchpad:** `0151` drops `MT_QUIRK_NO_MODE_REPORTS` (inherited from the 7.1.0-dev tree), so
+  hid-multitouch sends the PTP mode reports normally; with `0150` the touchpad works at boot, after an MCU
+  reset and across suspend. The keyboard dock driver was also submitted upstream (linux-input, 10.12).
+- **SMB1396 charge pumps (work in progress, off):** `modules/smb1396/` (driver; probe only reads, enabling
+  needs `allow_enable=1`) and `q706f-cp-policy` (USB-PD PPS policy for the pumps, dry run by default; its
+  service is not enabled). Nothing of this is active and none of it has been tested with power: it needs a
+  PPS charger and a device-tree change that is not published yet.
+
 ## Keyboard Pack update (2026-12-10): pogo keyboard and touchpad work
 
 Tested with the original Lenovo Keyboard Pack (KB-Q704-1) on one tablet, Linux 7.4-rc6.
@@ -249,7 +268,7 @@ the effect on the device; "SSH" means it was only verified with commands and log
 | Stylus (Precision Pen 3) on screen | ✅ | Pressure 0–4095, separate tablet device. `0113` switches the digitizer into pen mode; tip/hover/tilt changes of `0109` not fully confirmed |
 | Pen over Bluetooth, pen wireless charging (CTN730) | ✅ | Out-of-tree `ctn730` module; charging and battery level confirmed |
 | Rotation / accelerometer, light sensor | ✅ / 🟡 | Through the SLPI sensor DSP: hexagonrpcd + libssc + patched iio-sensor-proxy (`setup-sensors.sh`) |
-| Pogo keyboard / touchpad | ✅ | Original Keyboard Pack confirmed on 7.4-rc6 (2026-12-10): keys, top-row keys, touchpad, dock switch, battery, mute LEDs; `0145`–`0150`, `hwdb.d/61-q706f-pogo-keyboard.hwdb`. Over Bluetooth after pairing over pogo (helper not published yet). Touchpad after suspend not confirmed |
+| Pogo keyboard / touchpad | ✅ | Original Keyboard Pack confirmed on 7.4-rc6 (2026-12-10): keys, top-row keys, touchpad, dock switch, battery, mute LEDs; `0145`–`0151`, `hwdb.d/61-q706f-pogo-keyboard.hwdb`; touchpad also after suspend. Over Bluetooth after pairing over pogo (helper not published yet) |
 | On-screen keyboard | ✅ | GJS OSK in the session (`setup-gjs-osk.sh`, optional); GNOME OSK forced on the login screen (not confirmed physically) |
 | Wi-Fi (QCA6390) | ✅ | 2.4 and 5 GHz; generic board data, regulatory domain from the timezone |
 | Bluetooth | ✅ | BLE HID (the pen); BT audio not tested |

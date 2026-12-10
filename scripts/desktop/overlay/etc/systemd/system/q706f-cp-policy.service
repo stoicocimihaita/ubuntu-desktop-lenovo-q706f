@@ -1,0 +1,13 @@
+[Unit]
+Description=SMB1396 charge pump PPS policy (NOT enabled: needs a PPS charger test first)
+# Needs: DT 0154 (charge-pump@34, PPS sink APDO), qcom_smb1396_cp with
+# allow_enable=1, and a USB-PD PPS charger. Without --enable it only logs
+# what it would do. See docs/smb1396-port/PLAN.md.
+ConditionPathExists=/sys/class/power_supply/smb1396-cp
+
+[Service]
+ExecStart=/usr/local/sbin/q706f-cp-policy
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target

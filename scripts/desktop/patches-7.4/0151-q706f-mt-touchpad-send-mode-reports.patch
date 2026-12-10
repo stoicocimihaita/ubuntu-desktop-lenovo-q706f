@@ -1,0 +1,26 @@
+From: Stoicoci Mihaita <stoicocimihaita@users.noreply.github.com>
+Subject: [PATCH] HID: multitouch: send the PTP mode reports to the Q706F touchpad again
+
+MT_QUIRK_NO_MODE_REPORTS (inherited from the 7.1.0-dev tree) kept
+hid-multitouch from ever setting the input mode and the surface/button
+switches of the keyboard touchpad, so after a keyboard MCU reset nothing
+turned it back on. With 0150 restarting it after MCU resets, the normal
+hid-multitouch behaviour works: tested 10.12.2026 with probe, use, cover
+close/suspend/resume. The only side effect is "failed to fetch feature 13"
+at probe (report 0x0d is not implemented). This is also what an upstream
+submission would do.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+--- a/drivers/hid/hid-multitouch.c
++++ b/drivers/hid/hid-multitouch.c
+@@ -308,8 +308,7 @@
+ 			MT_QUIRK_HOVERING |
+ 			MT_QUIRK_CONTACT_CNT_ACCURATE |
+ 			MT_QUIRK_STICKY_FINGERS |
+-			MT_QUIRK_WIN8_PTP_BUTTONS |
+-			MT_QUIRK_NO_MODE_REPORTS,
++			MT_QUIRK_WIN8_PTP_BUTTONS,
+ 		.export_all_inputs = true },
+ 	{ .name = MT_CLS_EXPORT_ALL_INPUTS,
+ 		.quirks = MT_QUIRK_ALWAYS_VALID |
