@@ -1,0 +1,14 @@
+#!/bin/bash
+# Mirror the default sink / source mute state (PipeWire) into the pogo keyboard key LEDs.
+# pw-dump --monitor prints JSON whenever an object changes; only lines about "mute" trigger a resync.
+L=/sys/class/leds/q706f-keyboard
+set_led() { [ -w "$L::$1/brightness" ] && echo "$2" > "$L::$1/brightness"; }
+muted() { case "$(wpctl get-volume "$1" 2>/dev/null)" in *MUTED*) echo 1 ;; *) echo 0 ;; esac; }
+sync_leds() {
+	set_led mute "$(muted @DEFAULT_AUDIO_SINK@)"
+	set_led micmute "$(muted @DEFAULT_AUDIO_SOURCE@)"
+}
+sync_leds
+pw-dump --monitor --no-colors | while read -r line; do
+	case "$line" in *'"mute"'*|*'"default.audio'*) sync_leds ;; esac
+done

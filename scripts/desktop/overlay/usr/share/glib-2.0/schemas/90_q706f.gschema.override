@@ -74,3 +74,21 @@ dash-max-icon-size=56
 [org.gnome.desktop.peripherals.tablet.stylus]
 button-action='right'
 secondary-button-action='right'
+
+# Pogo keyboard touchpad: right click in the bottom-right corner (owner, 9.12.2026);
+# GNOME default "fingers" only right-clicks with a two-finger click.
+[org.gnome.desktop.peripherals.touchpad]
+click-method='areas'
+
+# Lenovo keyboard pack top row (pogo and Bluetooth): fullscreen, split view, PC mode and lock keys.
+[org.gnome.desktop.wm.keybindings]
+toggle-fullscreen=['XF86FullScreen']
+show-desktop=['XF86Launch2']
+
+[org.gnome.mutter.keybindings]
+toggle-tiled-left=['XF86Launch1']
+
+[org.gnome.settings-daemon.plugins.media-keys]
+screensaver=['<Super>l', 'XF86ScreenSaver']
+# The search key opens the ArcMenu runner (user setting of the extension: runner-hotkey=['XF86Search']).
+search-static=@as []

@@ -1,0 +1,27 @@
+From: Stoicoci Mihaita <stoicocimihaita@users.noreply.github.com>
+Subject: [PATCH] arm64: dts: qcom: q706f: keep POGO_FET_CTRL high at keyboard probe
+
+The keyboard pinctrl state drove PM8150B GPIO5 low on every probe of the
+pogo keyboard; the docked touchpad needs it high.
+
+---
+--- a/arch/arm64/boot/dts/qcom/sm8250-lenovo-q706f.dts
++++ b/arch/arm64/boot/dts/qcom/sm8250-lenovo-q706f.dts
+@@ -1499,10 +1499,16 @@
+ 		output-high;
+ 		power-source = <0x00>;
+ 	};
++	/*
++	 * POGO_FET_CTRL: keep it high from the first keyboard probe on, so the
++	 * pogo path is never switched to the cradle setting while the keyboard
++	 * MCU and the touchpad bridge come up (q706f-pogo-fet.service only
++	 * raises it after the bind).
++	 */
+ 	keyboard_default: pogo_fet_ctrl_default {
+ 		pins = "gpio5";
+ 		function = "normal";
+-		output-low;
++		output-high;
+ 		power-source = <0x00>;
+ 	};
+ };

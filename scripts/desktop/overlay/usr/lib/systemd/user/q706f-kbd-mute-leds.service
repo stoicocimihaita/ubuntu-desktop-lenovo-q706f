@@ -1,0 +1,12 @@
+[Unit]
+Description=Mirror the mute state into the pogo keyboard key LEDs
+After=pipewire-pulse.service
+Wants=pipewire-pulse.service
+
+[Service]
+ExecStart=/usr/local/bin/q706f-kbd-mute-leds
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target

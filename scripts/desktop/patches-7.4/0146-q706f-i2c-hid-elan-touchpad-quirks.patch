@@ -1,0 +1,29 @@
+From: Stoicoci Mihaita <stoicocimihaita@users.noreply.github.com>
+Subject: [PATCH] HID: i2c-hid: keep the generic ELAN quirks for the Q706F touchpad
+
+i2c_hid_lookup_quirk() keeps the last matching entry, so the Q706F
+touchpad entry dropped NO_WAKEUP_AFTER_RESET and BOGUS_IRQ from the
+generic ELAN entry and got an extra PWR_ON after RESET, which the stock
+driver never sends.
+
+---
+--- a/drivers/hid/i2c-hid/i2c-hid-core.c
++++ b/drivers/hid/i2c-hid/i2c-hid-core.c
+@@ -166,10 +166,15 @@
+ 	 * implement the I2C HID SET_POWER state machine reliably.  Sending
+ 	 * SLEEP/ON around system suspend can leave it alive but no longer
+ 	 * producing interrupts.  Lenovo's downstream driver deliberately
+-	 * skips both commands for this device.
++	 * skips both commands for this device.  The lookup keeps the last
++	 * match, so repeat the generic ELAN quirks: an extra PWR_ON after
++	 * RESET is what the generic entry avoids, and the stock driver
++	 * never sends it either.
+ 	 */
+ 	{ USB_VENDOR_ID_ELAN, I2C_DEVICE_ID_ELAN_Q706F_TOUCHPAD,
+-		I2C_HID_QUIRK_KEEP_POWER_ON_SUSPEND },
++		I2C_HID_QUIRK_KEEP_POWER_ON_SUSPEND |
++		I2C_HID_QUIRK_NO_WAKEUP_AFTER_RESET |
++		I2C_HID_QUIRK_BOGUS_IRQ },
+ 	/* The Q706F keyboard MCU is subject to the same cover power domain. */
+ 	{ USB_VENDOR_ID_LENOVO, I2C_DEVICE_ID_LENOVO_Q706F_KEYBOARD,
+ 		I2C_HID_QUIRK_KEEP_POWER_ON_SUSPEND |

@@ -1,0 +1,3 @@
+# The keyboard node's pinctrl default state drives POGO_FET_CTRL low on every (re)probe of i2c 3-0061,
+# which kills the touchpad: set it high again once the keyboard HID driver is bound.
+ACTION=="bind", SUBSYSTEM=="hid", DRIVER=="lenovo-q706f-kbd", RUN+="/usr/bin/systemctl --no-block restart q706f-pogo-fet.service"

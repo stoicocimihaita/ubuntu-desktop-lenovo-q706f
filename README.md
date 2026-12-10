@@ -9,7 +9,7 @@ Discussion, questions and test reports: [XDA thread](https://xdaforums.com/t/rom
 
 - **Stage: bring-up.** It runs as the author's daily test system on **one** tablet
   (8 GB / 256 GB, ROW), but it is not a finished product. Treat it as a developer preview.
-- **Kernel:** the author's tablet runs mainline **Linux 7.4-rc5** with the series in
+- **Kernel:** the author's tablet runs mainline **Linux 7.4-rc6** with the series in
   [`scripts/desktop/patches-7.4/`](scripts/desktop/patches-7.4/README)
   (`build-kernel-7.4.sh`). The previous base, upstream **Linux 7.3.4** (kernel.org tarball,
   sha256 pinned) with [`scripts/desktop/patches/`](scripts/desktop/patches/README), is still
@@ -40,6 +40,39 @@ it is no longer maintained.
 | GNOME desktop (dash-to-panel layout) | System Monitor: 8 cores, 8 GB RAM, zram swap |
 | ![About](docs/screenshots/03-about.png) | ![On-screen keyboard](docs/screenshots/04-on-screen-keyboard.png) |
 | Settings → About | On-screen keyboard (GJS OSK) |
+
+## Keyboard Pack update (2026-12-10): pogo keyboard and touchpad work
+
+Tested with the original Lenovo Keyboard Pack (KB-Q704-1) on one tablet, Linux 7.4-rc6.
+
+- **Over pogo:** keys, the Lenovo top-row keys, the touchpad (multi-touch, click), the dock
+  switch (GNOME leaves tablet mode when the keyboard is attached), the keyboard battery and the
+  speaker-mute / mic-mute LEDs all work, also after detach/attach, a reboot and a reset of the keyboard MCU.
+- **Why the touchpad was dead:** the touchpad (Elan `04F3:31F3`) sits behind the keyboard host
+  MCU in the tablet. When i2c-hid resets that MCU, the touchpad forgets its Windows Precision
+  Touchpad mode and goes completely silent (no interrupt at all) until the host sends the PTP
+  start sequence again, which stock Android does. `0150` makes `lenovo-q706f-kbd` send it after
+  probe and resume: read the contact count and the PTP certificate, then set normal latency,
+  touchpad input mode and surface + button switches on.
+- **POGO_FET_CTRL** (PM8150B GPIO5) must be high for the touchpad: `0147` (pinctrl) and
+  `q706f-pogo-fet.service`.
+- **Touchpad key:** the keyboard switches its touchpad itself; `0149` reports the new state as
+  `KEY_TOUCHPAD_ON/OFF`, so GNOME shows its on/off notice and follows the keyboard instead of
+  toggling the touchpad a second time.
+- **Top-row keys** (`hwdb.d/61-q706f-pogo-keyboard.hwdb`, the same for pogo and Bluetooth):
+  Back = Escape, mute, volume, mic mute, brightness, search (opens the ArcMenu runner, a user
+  setting), screenshot, fullscreen, split view (tile left), PC key (show desktop), lock; the
+  globe key acts as Super.
+- **Over Bluetooth (keyboard detached):** pairing needs the tablet's Bluetooth address and a key
+  written to the keyboard MCU over pogo first, as stock does (`kb_bt_set`); the helper script is
+  not in this repository yet. After that, keys, touchpad and battery (BlueZ battery service)
+  work over Bluetooth LE. The mute LEDs cannot be driven over Bluetooth (no such report in the
+  keyboard's Bluetooth descriptor; stock does not either).
+- Also new: `0146` (i2c-hid quirks for the Elan touchpad), `0148` (keyboard MCU: no wake-up
+  wait after reset), kernel moved to **Linux 7.4-rc6**.
+
+Not confirmed yet: the touchpad after suspend (`0150` re-sends the start sequence on resume) and after a long suspend with the pogo rail switched off
+(`POGO_OFF_IN_SLEEP=1`), and keyboard current draw in suspend.
 
 ## Sleep current update (2026-12-04): 19 mA overnight
 
@@ -216,7 +249,7 @@ the effect on the device; "SSH" means it was only verified with commands and log
 | Stylus (Precision Pen 3) on screen | ✅ | Pressure 0–4095, separate tablet device. `0113` switches the digitizer into pen mode; tip/hover/tilt changes of `0109` not fully confirmed |
 | Pen over Bluetooth, pen wireless charging (CTN730) | ✅ | Out-of-tree `ctn730` module; charging and battery level confirmed |
 | Rotation / accelerometer, light sensor | ✅ / 🟡 | Through the SLPI sensor DSP: hexagonrpcd + libssc + patched iio-sensor-proxy (`setup-sensors.sh`) |
-| Pogo keyboard / touchpad | 🟡 | Detected, tablet-mode switch implemented; typing and attach/detach not confirmed |
+| Pogo keyboard / touchpad | ✅ | Original Keyboard Pack confirmed on 7.4-rc6 (2026-12-10): keys, top-row keys, touchpad, dock switch, battery, mute LEDs; `0145`–`0150`, `hwdb.d/61-q706f-pogo-keyboard.hwdb`. Over Bluetooth after pairing over pogo (helper not published yet). Touchpad after suspend not confirmed |
 | On-screen keyboard | ✅ | GJS OSK in the session (`setup-gjs-osk.sh`, optional); GNOME OSK forced on the login screen (not confirmed physically) |
 | Wi-Fi (QCA6390) | ✅ | 2.4 and 5 GHz; generic board data, regulatory domain from the timezone |
 | Bluetooth | ✅ | BLE HID (the pen); BT audio not tested |

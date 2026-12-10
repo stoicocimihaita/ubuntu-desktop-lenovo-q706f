@@ -1,0 +1,79 @@
+From: Stoicoci Mihaita <stoicocimihaita@users.noreply.github.com>
+Subject: [PATCH] HID: lenovo-q706f-kbd: report the keyboard's touchpad state
+
+The keyboard handles its touchpad key itself and reports the touchpad
+state in status bit 6. Send KEY_TOUCHPAD_ON/OFF on changes so that the
+desktop shows it (GNOME on-screen notice), instead of letting the desktop
+toggle the touchpad a second time.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+--- a/drivers/hid/hid-lenovo-q706f-kbd.c
++++ b/drivers/hid/hid-lenovo-q706f-kbd.c
+@@ -26,6 +26,10 @@
+  * HAL does, with the undeclared output report 4: one byte, bit 0 speaker mute,
+  * bit 1 mic mute. They are plain LED class devices; userspace mirrors the
+  * mute state into them.
++ *
++ * The touchpad key is handled by the keyboard itself (it suspends the touchpad
++ * and reports it in status bit 6); report the new state as KEY_TOUCHPAD_ON/OFF
++ * so that the desktop can show it.
+  */
+ 
+ #include <linux/bitfield.h>
+@@ -45,6 +49,7 @@
+ #define Q706F_KBD_STATUS_REPORT		0x06
+ #define Q706F_KBD_STATUS_ONLINE		BIT(0)
+ #define Q706F_KBD_STATUS_STATE		GENMASK(5, 4)
++#define Q706F_KBD_STATUS_TP_OFF		BIT(6)
+ #define Q706F_KBD_STATE_STOPPED		2
+ #define Q706F_KBD_BATTERY_BYTE		7
+ #define Q706F_KBD_LED_REPORT		0x04
+@@ -60,6 +65,7 @@
+ 	u8 led_bits;
+ 	struct work_struct led_work;
+ 	bool online;
++	int tp_off;			/* -1: unknown */
+ 	int capacity;			/* -1: not reported yet */
+ };
+ 
+@@ -178,6 +184,22 @@
+ 			    !online || state == Q706F_KBD_STATE_STOPPED);
+ 	input_sync(kbd->sw);
+ 
++	if (online) {
++		int tp_off = !!(data[1] & Q706F_KBD_STATUS_TP_OFF);
++
++		/* Only changes: no on-screen notice at attach or probe. */
++		if (kbd->tp_off >= 0 && tp_off != kbd->tp_off) {
++			unsigned int key = tp_off ? KEY_TOUCHPAD_OFF :
++						    KEY_TOUCHPAD_ON;
++
++			input_report_key(kbd->sw, key, 1);
++			input_sync(kbd->sw);
++			input_report_key(kbd->sw, key, 0);
++			input_sync(kbd->sw);
++		}
++		kbd->tp_off = tp_off;
++	}
++
+ 	scoped_guard(mutex, &kbd->led_lock) {
+ 		was_online = kbd->online;
+ 		kbd->online = online;
+@@ -206,6 +228,7 @@
+ 
+ 	kbd->hdev = hdev;
+ 	kbd->capacity = -1;
++	kbd->tp_off = -1;
+ 	mutex_init(&kbd->led_lock);
+ 	INIT_WORK(&kbd->led_work, q706f_kbd_led_work);
+ 
+@@ -219,6 +242,8 @@
+ 	kbd->sw->id.vendor = hdev->vendor;
+ 	kbd->sw->id.product = hdev->product;
+ 	input_set_capability(kbd->sw, EV_SW, SW_TABLET_MODE);
++	input_set_capability(kbd->sw, EV_KEY, KEY_TOUCHPAD_ON);
++	input_set_capability(kbd->sw, EV_KEY, KEY_TOUCHPAD_OFF);
+ 	/* No keyboard until the MCU says otherwise. */
+ 	__set_bit(SW_TABLET_MODE, kbd->sw->sw);
+ 

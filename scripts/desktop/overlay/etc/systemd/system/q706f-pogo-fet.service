@@ -1,0 +1,16 @@
+[Unit]
+Description=Drive POGO_FET_CTRL high so the pogo keyboard touchpad works
+# PM8150B GPIO5 (POGO_FET_CTRL). The Lenovo kernel drives it high at keyboard
+# probe and low only while a charging cradle is connected (MCU status bit 3);
+# with it low the keyboard keys work but the Elan touchpad (i2c9 0x60) never
+# raises its interrupt. Measured on 9.12.2026: low = 0 events, high = touchpad
+# works. Not a persistent write: stopping the service releases the line.
+After=sysinit.target
+
+[Service]
+Type=exec
+ExecStart=/usr/bin/gpioset -c gpiochip1 --consumer q706f-pogo-fet 4=1
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target

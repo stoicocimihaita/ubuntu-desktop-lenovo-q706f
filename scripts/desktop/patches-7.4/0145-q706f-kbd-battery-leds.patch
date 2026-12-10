@@ -1,0 +1,277 @@
+From: Stoicoci Mihaita <stoicocimihaita@users.noreply.github.com>
+Subject: [PATCH] HID: lenovo-q706f-kbd: keyboard battery and mute key LEDs
+
+Report the pogo keyboard battery (status report byte 7) as a device-scope
+power supply, treat keyboard state "stopped" as tablet mode, and expose the
+speaker-mute and mic-mute key LEDs, driven like the Lenovo keyboard HAL with
+the undeclared output report 4 (bit 0 speaker, bit 1 mic).
+
+---
+--- a/drivers/hid/hid-lenovo-q706f-kbd.c
++++ b/drivers/hid/hid-lenovo-q706f-kbd.c
+@@ -14,38 +14,183 @@
+  *   bit 6    touchpad suspended
+  *   bit 7    keyboard hall sensor (folio closed)
+  *
+- * Expose "keyboard not attached" as SW_TABLET_MODE. The MCU sends the report
+- * once right after reset, which is before the HID device can be opened;
+- * i2c-hid replays it on open (I2C_HID_QUIRK_REPLAY_EARLY_REPORT).
++ * Byte 7 is the keyboard battery level in percent (the keyboard has its own
++ * battery and also works detached over Bluetooth).
++ *
++ * Expose "keyboard not attached or stopped" as SW_TABLET_MODE and the battery
++ * as a power supply. The MCU sends the report once right after reset, which is
++ * before the HID device can be opened; i2c-hid replays it on open
++ * (I2C_HID_QUIRK_REPLAY_EARLY_REPORT).
++ *
++ * The speaker-mute and mic-mute key LEDs are driven, like the Lenovo keyboard
++ * HAL does, with the undeclared output report 4: one byte, bit 0 speaker mute,
++ * bit 1 mic mute. They are plain LED class devices; userspace mirrors the
++ * mute state into them.
+  */
+ 
++#include <linux/bitfield.h>
+ #include <linux/bits.h>
+ #include <linux/device.h>
+ #include <linux/hid.h>
+ #include <linux/input.h>
++#include <linux/leds.h>
+ #include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/power_supply.h>
++#include <linux/slab.h>
++#include <linux/workqueue.h>
+ 
+ #include "hid-ids.h"
+ 
+ #define Q706F_KBD_STATUS_REPORT		0x06
+ #define Q706F_KBD_STATUS_ONLINE		BIT(0)
++#define Q706F_KBD_STATUS_STATE		GENMASK(5, 4)
++#define Q706F_KBD_STATE_STOPPED		2
++#define Q706F_KBD_BATTERY_BYTE		7
++#define Q706F_KBD_LED_REPORT		0x04
+ 
+ struct q706f_kbd {
++	struct hid_device *hdev;
+ 	struct input_dev *sw;
++	struct power_supply *battery;
++	struct power_supply_desc battery_desc;
++	struct led_classdev led_mute;
++	struct led_classdev led_micmute;
++	struct mutex led_lock;		/* led_bits and the output report */
++	u8 led_bits;
++	struct work_struct led_work;
++	bool online;
++	int capacity;			/* -1: not reported yet */
+ };
+ 
++static int q706f_kbd_leds_write(struct q706f_kbd *kbd)
++{
++	u8 *buf;
++	int ret;
++
++	buf = kmalloc(2, GFP_KERNEL);
++	if (!buf)
++		return -ENOMEM;
++	buf[0] = Q706F_KBD_LED_REPORT;
++	buf[1] = kbd->led_bits;
++	ret = hid_hw_output_report(kbd->hdev, buf, 2);
++	kfree(buf);
++
++	return ret < 0 ? ret : 0;
++}
++
++static int q706f_kbd_led_set(struct q706f_kbd *kbd, u8 bit,
++			     enum led_brightness value)
++{
++	int ret = 0;
++
++	guard(mutex)(&kbd->led_lock);
++	if (value)
++		kbd->led_bits |= bit;
++	else
++		kbd->led_bits &= ~bit;
++	/* Detached: the bits are sent again when the keyboard comes back. */
++	if (kbd->online)
++		ret = q706f_kbd_leds_write(kbd);
++
++	return ret;
++}
++
++static int q706f_kbd_led_mute_set(struct led_classdev *cdev,
++				  enum led_brightness value)
++{
++	struct q706f_kbd *kbd = container_of(cdev, struct q706f_kbd, led_mute);
++
++	return q706f_kbd_led_set(kbd, BIT(0), value);
++}
++
++static int q706f_kbd_led_micmute_set(struct led_classdev *cdev,
++				     enum led_brightness value)
++{
++	struct q706f_kbd *kbd = container_of(cdev, struct q706f_kbd,
++					     led_micmute);
++
++	return q706f_kbd_led_set(kbd, BIT(1), value);
++}
++
++static void q706f_kbd_led_work(struct work_struct *work)
++{
++	struct q706f_kbd *kbd = container_of(work, struct q706f_kbd, led_work);
++
++	guard(mutex)(&kbd->led_lock);
++	if (kbd->online)
++		q706f_kbd_leds_write(kbd);
++}
++
++static const enum power_supply_property q706f_kbd_battery_props[] = {
++	POWER_SUPPLY_PROP_PRESENT,
++	POWER_SUPPLY_PROP_CAPACITY,
++	POWER_SUPPLY_PROP_SCOPE,
++	POWER_SUPPLY_PROP_MODEL_NAME,
++};
++
++static int q706f_kbd_battery_get(struct power_supply *psy,
++				 enum power_supply_property psp,
++				 union power_supply_propval *val)
++{
++	struct q706f_kbd *kbd = power_supply_get_drvdata(psy);
++
++	switch (psp) {
++	case POWER_SUPPLY_PROP_PRESENT:
++		val->intval = kbd->online && kbd->capacity >= 0;
++		return 0;
++	case POWER_SUPPLY_PROP_CAPACITY:
++		if (!kbd->online || kbd->capacity < 0)
++			return -ENODATA;
++		val->intval = kbd->capacity;
++		return 0;
++	case POWER_SUPPLY_PROP_SCOPE:
++		val->intval = POWER_SUPPLY_SCOPE_DEVICE;
++		return 0;
++	case POWER_SUPPLY_PROP_MODEL_NAME:
++		val->strval = "Lenovo Tab P12 Pro keyboard";
++		return 0;
++	default:
++		return -EINVAL;
++	}
++}
++
+ static int q706f_kbd_raw_event(struct hid_device *hdev,
+ 			       struct hid_report *report, u8 *data, int size)
+ {
+ 	struct q706f_kbd *kbd = hid_get_drvdata(hdev);
++	bool online, was_online;
++	int capacity = -1;
++	u8 state;
+ 
+ 	if (report->id != Q706F_KBD_STATUS_REPORT || size < 2)
+ 		return 0;
+ 
++	online = data[1] & Q706F_KBD_STATUS_ONLINE;
++	state = FIELD_GET(Q706F_KBD_STATUS_STATE, data[1]);
++	if (online && size > Q706F_KBD_BATTERY_BYTE &&
++	    data[Q706F_KBD_BATTERY_BYTE] <= 100)
++		capacity = data[Q706F_KBD_BATTERY_BYTE];
++
++	hid_dbg(hdev, "status %*ph\n", size, data);
++
+ 	input_report_switch(kbd->sw, SW_TABLET_MODE,
+-			    !(data[1] & Q706F_KBD_STATUS_ONLINE));
++			    !online || state == Q706F_KBD_STATE_STOPPED);
+ 	input_sync(kbd->sw);
+ 
++	scoped_guard(mutex, &kbd->led_lock) {
++		was_online = kbd->online;
++		kbd->online = online;
++	}
++	if (capacity >= 0 || !online)
++		kbd->capacity = capacity;
++	if (kbd->battery)
++		power_supply_changed(kbd->battery);
++
++	/* raw_event runs in atomic context: the LED resync sleeps. */
++	if (online && !was_online && kbd->led_bits)
++		schedule_work(&kbd->led_work);
++
+ 	return 0;
+ }
+ 
+@@ -59,6 +204,11 @@
+ 	if (!kbd)
+ 		return -ENOMEM;
+ 
++	kbd->hdev = hdev;
++	kbd->capacity = -1;
++	mutex_init(&kbd->led_lock);
++	INIT_WORK(&kbd->led_work, q706f_kbd_led_work);
++
+ 	kbd->sw = devm_input_allocate_device(&hdev->dev);
+ 	if (!kbd->sw)
+ 		return -ENOMEM;
+@@ -78,6 +228,32 @@
+ 	if (ret)
+ 		return ret;
+ 
++	kbd->battery_desc.name = devm_kasprintf(&hdev->dev, GFP_KERNEL,
++						"q706f-keyboard-%s",
++						dev_name(&hdev->dev));
++	if (!kbd->battery_desc.name)
++		return -ENOMEM;
++	kbd->battery_desc.type = POWER_SUPPLY_TYPE_BATTERY;
++	kbd->battery_desc.properties = q706f_kbd_battery_props;
++	kbd->battery_desc.num_properties = ARRAY_SIZE(q706f_kbd_battery_props);
++	kbd->battery_desc.get_property = q706f_kbd_battery_get;
++	{
++		struct power_supply_config cfg = { .drv_data = kbd };
++
++		kbd->battery = devm_power_supply_register(&hdev->dev,
++							  &kbd->battery_desc,
++							  &cfg);
++		if (IS_ERR(kbd->battery))
++			return PTR_ERR(kbd->battery);
++	}
++
++	kbd->led_mute.name = "q706f-keyboard::mute";
++	kbd->led_mute.max_brightness = 1;
++	kbd->led_mute.brightness_set_blocking = q706f_kbd_led_mute_set;
++	kbd->led_micmute.name = "q706f-keyboard::micmute";
++	kbd->led_micmute.max_brightness = 1;
++	kbd->led_micmute.brightness_set_blocking = q706f_kbd_led_micmute_set;
++
+ 	ret = hid_parse(hdev);
+ 	if (ret)
+ 		return ret;
+@@ -98,6 +274,12 @@
+ 	if (ret)
+ 		goto err_hw_stop;
+ 
++	ret = devm_led_classdev_register(&hdev->dev, &kbd->led_mute);
++	if (!ret)
++		ret = devm_led_classdev_register(&hdev->dev, &kbd->led_micmute);
++	if (ret)
++		hid_warn(hdev, "key LEDs not registered: %d\n", ret);
++
+ 	return 0;
+ 
+ err_hw_stop:
+@@ -109,6 +291,12 @@
+ 
+ static void q706f_kbd_remove(struct hid_device *hdev)
+ {
++	struct q706f_kbd *kbd = hid_get_drvdata(hdev);
++
++	/* The LEDs are unregistered (devm) after this: no more output reports. */
++	scoped_guard(mutex, &kbd->led_lock)
++		kbd->online = false;
++	cancel_work_sync(&kbd->led_work);
+ 	hid_hw_close(hdev);
+ 	hid_hw_stop(hdev);
+ }
+@@ -129,5 +317,5 @@
+ };
+ module_hid_driver(q706f_kbd_driver);
+ 
+-MODULE_DESCRIPTION("Lenovo Tab P12 Pro pogo keyboard tablet mode switch");
++MODULE_DESCRIPTION("Lenovo Tab P12 Pro pogo keyboard: tablet mode, battery, key LEDs");
+ MODULE_LICENSE("GPL");

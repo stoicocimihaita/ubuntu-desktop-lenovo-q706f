@@ -1,0 +1,17 @@
+From: Stoicoci Mihaita <stoicocimihaita@users.noreply.github.com>
+Subject: [PATCH] HID: i2c-hid: no PWR_ON after RESET for the Q706F keyboard MCU
+
+The stock driver never sends it; match stock for the MCU as 0146 does for
+the touchpad.
+
+---
+--- a/drivers/hid/i2c-hid/i2c-hid-core.c
++++ b/drivers/hid/i2c-hid/i2c-hid-core.c
+@@ -178,6 +178,7 @@
+ 	/* The Q706F keyboard MCU is subject to the same cover power domain. */
+ 	{ USB_VENDOR_ID_LENOVO, I2C_DEVICE_ID_LENOVO_Q706F_KEYBOARD,
+ 		I2C_HID_QUIRK_KEEP_POWER_ON_SUSPEND |
++		I2C_HID_QUIRK_NO_WAKEUP_AFTER_RESET |
+ 		I2C_HID_QUIRK_REPLAY_EARLY_REPORT },
+ 	{ 0, 0 }
+ };

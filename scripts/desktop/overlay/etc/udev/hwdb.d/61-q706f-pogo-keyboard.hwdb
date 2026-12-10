@@ -1,0 +1,13 @@
+# Lenovo Tab P12 Pro (TB-Q706F) pogo keyboard (I2C-HID 17EF:6127, and the same keyboard over BLE): Lenovo consumer usages
+# that mainline hid-input leaves unmapped. Actions from the stock Vendor_17ef_Product_6127.kl.
+evdev:input:b0018v17EFp6127*
+evdev:input:b0005v17EFp6127*
+ KEYBOARD_KEY_c0224=esc
+ KEYBOARD_KEY_c0391=micmute
+ KEYBOARD_KEY_c0392=reserved
+ KEYBOARD_KEY_c0393=search
+ KEYBOARD_KEY_c0394=zoom
+ KEYBOARD_KEY_c0395=prog1
+ KEYBOARD_KEY_c0396=prog2
+ KEYBOARD_KEY_c038e=screenlock
+ KEYBOARD_KEY_c0390=leftmeta

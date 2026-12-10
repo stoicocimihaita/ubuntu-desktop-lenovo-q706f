@@ -1,0 +1,199 @@
+From: Stoicoci Mihaita <stoicocimihaita@users.noreply.github.com>
+Subject: [PATCH] HID: lenovo-q706f-kbd: start the keyboard touchpad after an MCU reset
+
+The pogo keyboard touchpad (Elan 04F3:31F3) is a second I2C-HID device
+behind the keyboard host MCU. i2c-hid resets the MCU when it probes the
+keyboard device, and the touchpad then forgets its Windows PTP mode and
+stays silent, interrupt included, until the host sends the PTP start
+sequence again. hid-multitouch does not send it for this device
+(MT_QUIRK_NO_MODE_REPORTS), and it would only do so at its own probe.
+
+After probe and resume, look up the touchpad on the HID bus and send the
+sequence the stock Android stack sends: read the contact count maximum
+and the PTP certificate, then set normal latency, touchpad input mode and
+surface + button switches on. Retry for a while if the touchpad is not
+bound yet.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+--- a/drivers/hid/hid-lenovo-q706f-kbd.c
++++ b/drivers/hid/hid-lenovo-q706f-kbd.c
+@@ -30,6 +30,13 @@
+  * The touchpad key is handled by the keyboard itself (it suspends the touchpad
+  * and reports it in status bit 6); report the new state as KEY_TOUCHPAD_ON/OFF
+  * so that the desktop can show it.
++ *
++ * The keyboard touchpad (Elan 04F3:31F3, a second I2C-HID device behind the
++ * same host MCU) forgets its Windows PTP mode whenever the MCU is reset, which
++ * i2c-hid does when it probes this device, and then stays silent, interrupt
++ * included. After probe and resume, send it the start sequence of the stock
++ * Android stack again: read the contact count and the PTP certificate, then
++ * set normal latency, touchpad input mode and surface + button switches on.
+  */
+ 
+ #include <linux/bitfield.h>
+@@ -43,6 +50,7 @@
+ #include <linux/power_supply.h>
+ #include <linux/slab.h>
+ #include <linux/workqueue.h>
++#include <linux/device/bus.h>
+ 
+ #include "hid-ids.h"
+ 
+@@ -54,6 +62,11 @@
+ #define Q706F_KBD_BATTERY_BYTE		7
+ #define Q706F_KBD_LED_REPORT		0x04
+ 
++#define Q706F_TP_VENDOR			0x04f3
++#define Q706F_TP_PRODUCT		0x31f3
++#define Q706F_TP_INIT_DELAY_MS		1000
++#define Q706F_TP_INIT_TRIES		15
++
+ struct q706f_kbd {
+ 	struct hid_device *hdev;
+ 	struct input_dev *sw;
+@@ -64,6 +77,8 @@
+ 	struct mutex led_lock;		/* led_bits and the output report */
+ 	u8 led_bits;
+ 	struct work_struct led_work;
++	struct delayed_work tp_work;
++	int tp_tries;
+ 	bool online;
+ 	int tp_off;			/* -1: unknown */
+ 	int capacity;			/* -1: not reported yet */
+@@ -128,6 +143,87 @@
+ 		q706f_kbd_leds_write(kbd);
+ }
+ 
++static int q706f_tp_match(struct device *dev, const void *data)
++{
++	struct hid_device *hdev = to_hid_device(dev);
++
++	return hdev->bus == BUS_I2C && hdev->vendor == Q706F_TP_VENDOR &&
++	       hdev->product == Q706F_TP_PRODUCT;
++}
++
++static int q706f_tp_start(struct hid_device *tp)
++{
++	static const struct {
++		u8 id;
++		u16 len;
++		u8 val;
++		bool set;
++	} seq[] = {
++		{ 0x02, 2, 0, false },		/* contact count maximum */
++		{ 0x06, 257, 0, false },	/* PTP certificate */
++		{ 0x07, 2, 0x00, true },	/* latency mode: normal */
++		{ 0x03, 2, 0x03, true },	/* input mode: touchpad */
++		{ 0x05, 2, 0x03, true },	/* surface and button switch on */
++	};
++	u8 *buf;
++	int i, ret = 0;
++
++	buf = kmalloc(257, GFP_KERNEL);
++	if (!buf)
++		return -ENOMEM;
++
++	for (i = 0; i < ARRAY_SIZE(seq); i++) {
++		buf[0] = seq[i].id;
++		buf[1] = seq[i].val;
++		ret = hid_hw_raw_request(tp, seq[i].id, buf, seq[i].len,
++					 HID_FEATURE_REPORT,
++					 seq[i].set ? HID_REQ_SET_REPORT :
++						      HID_REQ_GET_REPORT);
++		/* The reads only matter for the touchpad's state machine. */
++		if (ret < 0 && seq[i].set)
++			break;
++		ret = 0;
++	}
++	kfree(buf);
++
++	return ret;
++}
++
++static void q706f_kbd_tp_work(struct work_struct *work)
++{
++	struct q706f_kbd *kbd = container_of(to_delayed_work(work),
++					     struct q706f_kbd, tp_work);
++	struct device *dev;
++	int ret = -ENODEV;
++
++	dev = bus_find_device(&hid_bus_type, NULL, NULL, q706f_tp_match);
++	if (dev) {
++		device_lock(dev);
++		/* Bound (and so started) by hid-multitouch. */
++		if (dev->driver)
++			ret = q706f_tp_start(to_hid_device(dev));
++		device_unlock(dev);
++		put_device(dev);
++	}
++
++	if (!ret) {
++		hid_dbg(kbd->hdev, "touchpad started\n");
++	} else if (++kbd->tp_tries < Q706F_TP_INIT_TRIES) {
++		schedule_delayed_work(&kbd->tp_work,
++				      msecs_to_jiffies(Q706F_TP_INIT_DELAY_MS));
++	} else {
++		hid_warn(kbd->hdev, "touchpad not started: %d\n", ret);
++	}
++}
++
++static void q706f_kbd_tp_schedule(struct q706f_kbd *kbd)
++{
++	kbd->tp_tries = 0;
++	/* The touchpad answers with an empty descriptor for a moment. */
++	mod_delayed_work(system_wq, &kbd->tp_work,
++			 msecs_to_jiffies(Q706F_TP_INIT_DELAY_MS));
++}
++
+ static const enum power_supply_property q706f_kbd_battery_props[] = {
+ 	POWER_SUPPLY_PROP_PRESENT,
+ 	POWER_SUPPLY_PROP_CAPACITY,
+@@ -231,6 +327,7 @@
+ 	kbd->tp_off = -1;
+ 	mutex_init(&kbd->led_lock);
+ 	INIT_WORK(&kbd->led_work, q706f_kbd_led_work);
++	INIT_DELAYED_WORK(&kbd->tp_work, q706f_kbd_tp_work);
+ 
+ 	kbd->sw = devm_input_allocate_device(&hdev->dev);
+ 	if (!kbd->sw)
+@@ -305,6 +402,8 @@
+ 	if (ret)
+ 		hid_warn(hdev, "key LEDs not registered: %d\n", ret);
+ 
++	q706f_kbd_tp_schedule(kbd);
++
+ 	return 0;
+ 
+ err_hw_stop:
+@@ -322,10 +421,18 @@
+ 	scoped_guard(mutex, &kbd->led_lock)
+ 		kbd->online = false;
+ 	cancel_work_sync(&kbd->led_work);
++	cancel_delayed_work_sync(&kbd->tp_work);
+ 	hid_hw_close(hdev);
+ 	hid_hw_stop(hdev);
+ }
+ 
++static int q706f_kbd_resume(struct hid_device *hdev)
++{
++	q706f_kbd_tp_schedule(hid_get_drvdata(hdev));
++
++	return 0;
++}
++
+ static const struct hid_device_id q706f_kbd_ids[] = {
+ 	{ HID_I2C_DEVICE(USB_VENDOR_ID_LENOVO,
+ 			 I2C_DEVICE_ID_LENOVO_Q706F_KEYBOARD) },
+@@ -339,8 +446,10 @@
+ 	.probe = q706f_kbd_probe,
+ 	.remove = q706f_kbd_remove,
+ 	.raw_event = q706f_kbd_raw_event,
++	.resume = q706f_kbd_resume,
++	.reset_resume = q706f_kbd_resume,
+ };
+ module_hid_driver(q706f_kbd_driver);
+ 
+-MODULE_DESCRIPTION("Lenovo Tab P12 Pro pogo keyboard: tablet mode, battery, key LEDs");
++MODULE_DESCRIPTION("Lenovo Tab P12 Pro pogo keyboard: tablet mode, battery, key LEDs, touchpad start");
+ MODULE_LICENSE("GPL");

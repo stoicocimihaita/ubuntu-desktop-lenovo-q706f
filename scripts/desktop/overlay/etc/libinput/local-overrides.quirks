@@ -1,0 +1,9 @@
+# Lenovo Keyboard Pack (TB-Q706F keyboard) over Bluetooth: the BLE report map puts AC Pan (REL_HWHEEL)
+# and a generic button (BTN_0) in the keyboard collection, so libinput adds the pointer capability to the
+# keyboard node and GNOME ignores its media/system keys. Over pogo the node is keyboard-only.
+[Lenovo Keyboard Pack keyboard node]
+MatchBus=bluetooth
+MatchVendor=0x17EF
+MatchProduct=0x6127
+MatchName=Lenovo Keyboard Pack Keyboard
+AttrEventCode=-REL_HWHEEL;-REL_HWHEEL_HI_RES;-BTN_0;
