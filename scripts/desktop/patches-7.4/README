@@ -1,4 +1,4 @@
-q706f (Lenovo Tab P12 Pro, SM8250) kernel series on top of Linux v7.4-rc3
+q706f (Lenovo Tab P12 Pro, SM8250) kernel series on top of Linux v7.4 (ported at v7.4-rc3)
 ==========================================================================
 
 Experimental port of ../patches/ (the v7.3.4 series) to v7.4-rc3. The 7.3.4 series stays
@@ -31,4 +31,17 @@ Added after the rc3 port (7.4 only):
     0142 q706f hall sensor wakes on cover open only
     0143 q706f S8C regulator in AUTO mode (sleep-current trial)
     0144 q706f remaining SMPS rails in AUTO mode (sleep-current trial)
-The build default is now v7.4-rc5 (VER=7.4-rc3 / 7.4-rc4 still selectable).
+Later additions (0145-0153, 0203-0206) are described in the header of each patch.
+
+Current base (23.12.2026): tag v7.4 (final), https://git.kernel.org/torvalds/t/linux-7.4.tar.gz
+sha256 4e74abad1357a91c265a5ee549d31bb04f79cd80da05d01ab74a490b8e848470 (pinned in
+../build-kernel-7.4.sh, which also keeps the rc3..rc6 hashes; VER=7.4-rcN selects one). The
+series moved rc3 -> rc4 -> rc5 -> rc6 -> 7.4 with re-diffs only, except:
+    0140 fastrpc ADSP remote heap no-map: dropped for v7.4, kept as
+         0140-...patch.upstream. v7.4 sm8250.dtsi declares adsp-rpc-remote-heap with
+         no-map and without reusable (c5e78d1c3, "sm8250: Make the ADSP remote heap
+         no-map", Qualcomm, v7.4-rc7), which is what 0140 did in the q706f dts.
+    0002 two drivers/misc/fastrpc.c hunks (client_id -> tgid) refreshed for v7.4: only the
+         context changed (new u32 handle in struct fastrpc_invoke_ctx and
+         ctx->handle = handle in fastrpc_context_alloc(), v7.4-rc7).
+Files named *.patch.upstream are not applied (the build takes *.patch only).

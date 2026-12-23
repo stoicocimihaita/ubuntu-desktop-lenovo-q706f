@@ -1,0 +1,2850 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Reference client for a Goodix fingerprint trusted application on Qualcomm
+ * QSEE, over the QSEECOM TEE driver.
+ *
+ * The protocol this speaks is documented in ../docs; this file is the working
+ * implementation, not the specification. It is a single-file test client: it
+ * blocks, prints to stdout and assumes one device.
+ *
+ *   gfharness --supp 0 serve            file service, every listener, one
+ *                                       process -- start this first
+ *   gfharness --load <app> <fwdir>      load the application (holds it open)
+ *   gfharness --bringup [--invoke]      DETECT_SENSOR, INIT, INIT_FINISHED
+ *   gfharness --capture <secs> --enroll  enrol a finger
+ *   gfharness --capture <secs> --auth    match a finger
+ *   gfharness --remove <fid>            unenrol
+ *   gfharness --enumerate               ask what the application has
+ *   gfharness --power <secs>            hold the sensor powered
+ *
+ * Build: cc -O2 -o gfharness gfharness.c
+ *
+ * ---------------------------------------------------------------------------
+ * q706f copy (Lenovo Tab P12 Pro, TA "goodixfp", protocol profile 2).
+ *
+ * Origin: harness/gfharness.c from github.com/wrobelda/goodix-fp-spi-linux
+ * (commit 4663eb9019f5, 2026-11-02), GPL-2.0-only (see that repository's
+ * LICENSE), plus the profile-2 patch from out/desktop/fp-eval/patches/
+ * profile2-gfharness.patch (stage 5, 16.11.2026). Changes for stage 6
+ * (docs/amprenta-etapa6/PLAN-ETAPA6.md):
+ *   - profile-2 offsets/sizes for REMOVE (188, finger @body+4), AUTHENTICATE
+ *     (120), AUTHENTICATE_FINISH (mask/op read @96/@100, written @100..@112),
+ *     the SAVE probe (108, @96/@100) and the ENUMERATE count/group fields;
+ *   - PRE_ENROLL challenge read at +96 (not +100: the 104-byte payload
+ *     ends at 104), GET_AUTH_ID 104 bytes, CANCEL 1009 with a zeroed
+ *     100-byte payload -- all three re-read from the stock libgf_hal.so;
+ *   - enroll() sends SET_ACTIVE_GROUP first;
+ *   - a hard allow-list of command ids in invoke_cls(): class 1 only, ids
+ *     1000 1001 1005 1006 1007 1009 1011 1012 1013 1014 1015 1016 1089;
+ *     1003/1004/1053-1056/1060-1062/109 and every other class are refused,
+ *     and only the goodixfp TA can be opened or loaded (no keymaster64,
+ *     gatekeeper or any other app);
+ *   - progress markers go to $GF_OUTDIR or --outdir (default
+ *     /var/lib/goodix-fp/harness), never to a home directory; raw IRQ frames
+ *     are not written unless --save-frames <dir> names a tmpfs directory;
+ *   - stage-6 sub-commands (--step6a/--step6b/--step6c, --enroll-loop),
+ *     exit codes the stage script can act on, TA_DEAD detection (+132),
+ *     shared-memory buffers released after every command.
+ *
+ *   q706f build: cc -O2 -Wall -DGF_PROFILE=2 -o gfharness gfharness.c
+ */
+
+#include <errno.h>
+#include <fcntl.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/vfs.h>
+#include <time.h>
+#include <unistd.h>
+
+#include <poll.h>
+#include <sys/socket.h>
+#include <linux/netlink.h>
+
+#include <linux/tee.h>
+
+#define SUPP_DEV	"/dev/teepriv0"
+
+/* This driver's TEE_IMPL_ID, which is how its client device is recognised. */
+#define TEE_IMPL_ID_QSEECOM	5
+
+/* Shared buffer handed to the listener; the TA reads and writes it in place. */
+/*
+ * Android registers listener 10 with a 0x5000 buffer. A read is bounded by it,
+ * and a template is bigger than a page, so 4096 silently truncates.
+ */
+#define SUPP_BUF_SIZE		0x5000
+
+#define GF_CMD_GET_DEV_INFO	1089
+
+/*
+ * GF_CMD_IRQ is what an event loop polls after the driver reports an
+ * interrupt. The payload is enormous -- 320 KiB -- because it doubles as the
+ * application's working area; no image data comes back through it.
+ *
+ * The request has to arm a control block near the end of that payload, at the
+ * absolute offsets below, or the application does not treat the interrupt as
+ * one worth acting on. A zeroed buffer already satisfies the fields that want
+ * zero, so only three have to be written.
+ */
+#define GF_CMD_IRQ		1016
+
+#ifndef GF_PROFILE
+#define GF_PROFILE 1
+#endif
+
+/*
+ * Protocol profile. 1 = reference platform (TA "gfenu", 100-byte command
+ * header). 2 = Lenovo Tab P12 Pro (q706f, TA "goodixfp", 96-byte header);
+ * offsets recovered from that device's stock libgf_hal.so / libgf_ca.so.
+ * Build with -DGF_PROFILE=2 for q706f.
+ */
+#if GF_PROFILE == 2
+#define GF_TA_NAME		"goodixfp"
+#define GF_BODY			96
+#define GF_IRQ_PAYLOAD		327584
+#define GF_IRQ_CTRL_MODE	327013
+#define GF_IRQ_CTRL_SIZE	327060
+#define GF_IRQ_CTRL_ARM		327580
+#define GF_IRQ_RSP_MASK		96
+#define GF_IRQ_RSP_OP		100
+#define GF_IRQ_RSP_NAV		132
+#define GF_ENROL_GROUP_OFF	0x4fcc0
+#define GF_ENROL_FINGER_OFF	0x4fcc4
+#define GF_ENROL_REMAIN_OFF	0x4fcc8
+#define GF_SAVE_PAYLOAD		108
+#define GF_ENUMERATE_PAYLOAD	180
+#define GF_SET_ACTIVE_GROUP_PAYLOAD	100
+#define GF_AUTH_FINISH_PAYLOAD	120
+#define GF_DETECT_PAYLOAD	516
+#define GF_INIT_PAYLOAD		344
+#define GF_INIT_FINISHED_PAYLOAD	100
+#define GF_DEVINFO_PAYLOAD	5496
+#define GF_PRE_ENROLL_PAYLOAD	104
+#define GF_ENROLL_PAYLOAD	176
+/*
+ * The challenge is the u64 at the body: gf_hal_common_pre_enroll does
+ * "ldr x9, [x9, #96]" on its 104-byte buffer (libgf_hal.so 0x1b9a8). Not
+ * +100 as first noted: that would read past the payload's end.
+ */
+#define GF_PRE_ENROLL_NONCE_OFF	96
+#define GF_ENROLL_TOKEN_OFF	106
+#define GF_ENUM_FINGER_OFF	140
+#define GF_REMOVE_PAYLOAD	188
+#define GF_AUTHENTICATE_PAYLOAD	120
+/* CANCEL: zeroed 100-byte payload (milan_an function_customize, 0x53d74). */
+#define GF_CANCEL_PAYLOAD	100
+/* GET_AUTH_ID: 104 bytes, u64 result at +96 (gf_hal_common_get_auth_id). */
+#define GF_GET_AUTH_ID_PAYLOAD	104
+#else
+#define GF_TA_NAME		"gfenu"
+#define GF_BODY			100
+#define GF_IRQ_PAYLOAD		327624
+#define GF_IRQ_CTRL_MODE	327049
+#define GF_IRQ_CTRL_SIZE	327096
+#define GF_IRQ_CTRL_ARM		327616
+#define GF_IRQ_RSP_MASK		100
+#define GF_IRQ_RSP_OP		104
+#define GF_IRQ_RSP_NAV		136
+#define GF_ENROL_GROUP_OFF	0x4fce4
+#define GF_ENROL_FINGER_OFF	0x4fce8
+#define GF_ENROL_REMAIN_OFF	0x4fcec
+#define GF_SAVE_PAYLOAD		112
+#define GF_ENUMERATE_PAYLOAD	184
+#define GF_SET_ACTIVE_GROUP_PAYLOAD	104
+#define GF_AUTH_FINISH_PAYLOAD	124
+#define GF_DETECT_PAYLOAD	520
+#define GF_INIT_PAYLOAD		348
+#define GF_INIT_FINISHED_PAYLOAD	104
+#define GF_DEVINFO_PAYLOAD	5500
+#define GF_PRE_ENROLL_PAYLOAD	112
+#define GF_ENROLL_PAYLOAD	180
+#define GF_PRE_ENROLL_NONCE_OFF	104
+#define GF_ENROLL_TOKEN_OFF	110
+#define GF_ENUM_FINGER_OFF	144
+#define GF_REMOVE_PAYLOAD	188
+#define GF_AUTHENTICATE_PAYLOAD	112
+#define GF_CANCEL_PAYLOAD	104
+#define GF_GET_AUTH_ID_PAYLOAD	112
+#endif
+
+/* ENUMERATE: count at the body, groups from body+4, fingers at GF_ENUM_FINGER_OFF. */
+#define GF_ENUM_COUNT_OFF	GF_BODY
+#define GF_ENUM_GROUP_OFF	(GF_BODY + 4)
+
+/* Frames to collect before a capture run can stop. */
+#define GF_WANT_FRAMES		40
+
+/*
+ * Enrolment progress, reported in the IRQ payload alongside each accepted
+ * sample. samples_remaining counts down to zero; the ids are what SAVE wants.
+ */
+
+/*
+ * Committing the template. gf_hal_save() builds a 112-byte body with the
+ * group id at +100 and the finger id the enrolment issued at +104; a zeroed
+ * body asks the application to commit finger 0, which does not exist.
+ */
+#define GF_CMD_PRE_ENROLL	1006
+#define GF_CMD_ENROLL		1007
+#define GF_CMD_POST_ENROLL	1008
+#define GF_CMD_CANCEL		1009
+#define GF_CMD_SAVE		1012
+#define GF_CMD_ENUMERATE	1015
+#define GF_CMD_REMOVE		1013
+#define GF_CMD_AUTHENTICATE	1010
+#define GF_CMD_AUTHENTICATE_FINISH	1086
+#define GF_CMD_GET_AUTH_ID	1011
+#define GF_CMD_SET_ACTIVE_GROUP	1014
+#define GF_ENUMERATE_MAX	10
+
+/* Status codes the stage-6 steps act on. */
+#define GF_ERR_FINGER_NOT_EXIST		1047
+#define GF_ERR_TA_DEAD			1049
+#define GF_ERR_INVALID_CHALLENGE	1056
+#define GF_ERR_UNTRUSTED_ENROLL		1057
+
+/*
+ * The only commands this build may send (stage 6). Everything else is
+ * refused in invoke_cls() before it reaches the kernel, and the process
+ * exits. In particular 1003/1004 (DOWNLOAD_FW/_CFG) and 1053-1056
+ * (TEST_DOWNLOAD_*, TEST_RESET_FWCFG) rewrite the sensor's firmware or
+ * configuration, 1060-1062 are factory-test enrolment paths, and 109 (class
+ * 2) installs the keymaster HMAC key. Classes 2, 3 and 4 are refused as a
+ * whole. AUTHENTICATE 1010 and AUTHENTICATE_FINISH 1086 (stage 7) are not on
+ * the list yet.
+ */
+static const uint32_t gf_allowed_cmds[] = {
+	1000,	/* DETECT_SENSOR */
+	1001,	/* INIT */
+	1005,	/* INIT_FINISHED */
+	1006,	/* PRE_ENROLL */
+	1007,	/* ENROLL */
+	1009,	/* CANCEL */
+	1011,	/* GET_AUTH_ID */
+	1012,	/* SAVE */
+	1013,	/* REMOVE */
+	1014,	/* SET_ACTIVE_GROUP */
+	1015,	/* ENUMERATE */
+	1016,	/* IRQ */
+	1089,	/* GET_DEV_INFO */
+};
+
+/* Never, whatever the list above says. */
+static const uint32_t gf_forbidden_cmds[] = {
+	109, 1003, 1004, 1053, 1054, 1055, 1056, 1060, 1061, 1062,
+};
+
+/* How many GF_CMD_IRQ commands one interrupt may take before we give up. */
+#define GF_IRQ_MAX_DRAIN	12
+
+/* Bits in the interrupt bitmask that matter here. */
+#define GF_IRQ_FINGER_DOWN	(1u << 1)
+#define GF_IRQ_FINGER_UP	(1u << 2)
+#define GF_IRQ_IMAGE		(1u << 7)
+#define GF_IRQ_RESET		(1u << 8)
+#define GF_IRQ_FRAME_DONE	(1u << 10)
+#define GF_IRQ_FDT_REVERSE	(1u << 14)
+
+/*
+ * The whole table, recovered from gf_strirq() in libgf_hal.so: it is a flat
+ * tbnz chain, one branch per bit, each block loading its own name. Worth
+ * having in full because the two bits that matter -- IMAGE and ONE_FRAME_DONE
+ * -- are the ones a stalled capture never reports, and telling "nothing
+ * happened" from "something unexpected happened" needs every name.
+ */
+static const char *const gf_irq_names[32] = {
+	[1]  = "FINGER_DOWN",		[2]  = "FINGER_UP",
+	[3]  = "MENUKEY_DOWN",		[4]  = "MENUKEY_UP",
+	[5]  = "BACKKEY_DOWN",		[6]  = "BACKKEY_UP",
+	[7]  = "IMAGE",			[8]  = "RESET",
+	[9]  = "TMR_IRQ_MNT",		[10] = "ONE_FRAME_DONE",
+	[11] = "ESD_IRQ",		[12] = "ADC_FIFO_FULL",
+	[13] = "ADC_FIFO_HALF",		[14] = "FDT_REVERSE",
+	[15] = "NAV",			[16] = "FARGO_ERR",
+	[17] = "FARGO_ERR_NOT_RESOLVED",[18] = "RESET_FIRST",
+	[19] = "RESET_FAILED",		[20] = "ESD_ERR",
+	[21] = "NAV_LEFT",		[22] = "NAV_RIGHT",
+	[23] = "NAV_UP",		[24] = "NAV_DOWN",
+	[25] = "PRESS_LIGHT",		[26] = "PRESS_HEAVY",
+	[27] = "UPDATE_BASE",		[28] = "TEMPERATURE_CHANGE",
+	[31] = "ERR_CHECKSUM",
+};
+
+/* The driver's netlink channel towards the HAL. */
+#define GF_NETLINK_PROTO	25
+#define GF_NET_EVENT_IRQ	1
+
+/*
+ * The companion character device owns the sensor's power. It enables the
+ * supply on open and drops it on release, and holds the part in reset until
+ * GF_IOC_RESET -- so the whole bring-up has to happen under one open, or the
+ * sensor is power-cycled between commands and nothing works.
+ */
+#define GF_DEV			"/dev/goodix_fp"
+#define GF_IOC_MAGIC		'g'
+#define GF_IOC_RESET		_IO(GF_IOC_MAGIC, 2)
+#define GF_IOC_ENABLE_IRQ	_IO(GF_IOC_MAGIC, 3)
+#define GF_IOC_ENABLE_SPI_CLK	_IOW(GF_IOC_MAGIC, 5, uint32_t)
+#define GF_IOC_ENABLE_POWER	_IO(GF_IOC_MAGIC, 7)
+
+/* Power the sensor up and return the fd, which must stay open. */
+static int sensor_power_up(void)
+{
+	uint32_t clk = 0;
+	int fd;
+
+	fd = open(GF_DEV, O_RDWR);
+	if (fd < 0) {
+		fprintf(stderr, "open %s: %s\n", GF_DEV, strerror(errno));
+		return -1;
+	}
+
+	if (ioctl(fd, GF_IOC_ENABLE_POWER))
+		fprintf(stderr, "ENABLE_POWER: %s\n", strerror(errno));
+
+	if (ioctl(fd, GF_IOC_RESET))
+		fprintf(stderr, "RESET: %s\n", strerror(errno));
+
+	usleep(20000);
+
+	if (ioctl(fd, GF_IOC_ENABLE_SPI_CLK, &clk))
+		fprintf(stderr, "ENABLE_SPI_CLK: %s\n", strerror(errno));
+
+	/*
+	 * Give the part time to come out of reset. 20ms is what the HAL uses
+	 * between reset and the SPI clock, but the first command after that
+	 * came back BAD_PARAMS while the same command sent a few seconds later
+	 * succeeded, so wait longer before driving it.
+	 */
+	usleep(500000);
+
+	printf("sensor powered up (%s held open)\n", GF_DEV);
+
+	return fd;
+}
+
+struct shm {
+	int id;
+	void *va;
+	size_t size;
+};
+
+static int shm_alloc(int fd, size_t size, struct shm *out)
+{
+	struct tee_ioctl_shm_alloc_data data = { .size = size };
+	int shm_fd;
+
+	shm_fd = ioctl(fd, TEE_IOC_SHM_ALLOC, &data);
+	if (shm_fd < 0) {
+		fprintf(stderr, "SHM_ALLOC(%zu): %s\n", size, strerror(errno));
+		return -1;
+	}
+
+	out->va = mmap(NULL, data.size, PROT_READ | PROT_WRITE, MAP_SHARED,
+		       shm_fd, 0);
+	close(shm_fd);
+	if (out->va == MAP_FAILED) {
+		fprintf(stderr, "mmap: %s\n", strerror(errno));
+		return -1;
+	}
+
+	out->id = data.id;
+	out->size = data.size;
+	memset(out->va, 0, data.size);
+
+	return 0;
+}
+
+/*
+ * Drop our mapping, which is the last reference once the command that used
+ * the buffer has returned. Without this every command leaked its buffers, and
+ * an enrolment issues hundreds of 320 KiB IRQ commands.
+ */
+static void shm_free(struct shm *s)
+{
+	if (s->va && s->va != MAP_FAILED)
+		munmap(s->va, s->size);
+	s->va = NULL;
+}
+
+/*
+ * Find the client device. Which /dev/teeN this driver gets depends on what
+ * else registered first -- it swapped with qcomtee across a reboot -- so ask
+ * each one what it is rather than hardcoding a number.
+ */
+static int open_client(void)
+{
+	struct tee_ioctl_version_data vers;
+	char path[32];
+	int i, fd;
+
+	for (i = 0; i < 8; i++) {
+		snprintf(path, sizeof(path), "/dev/tee%d", i);
+		fd = open(path, O_RDWR);
+		if (fd < 0)
+			continue;
+
+		if (!ioctl(fd, TEE_IOC_VERSION, &vers) &&
+		    vers.impl_id == TEE_IMPL_ID_QSEECOM) {
+			printf("using %s\n", path);
+			return fd;
+		}
+
+		close(fd);
+	}
+
+	fprintf(stderr, "no QSEECOM TEE device found\n");
+
+	return -1;
+}
+
+static int show_version(int fd)
+{
+	struct tee_ioctl_version_data vers;
+
+	if (ioctl(fd, TEE_IOC_VERSION, &vers)) {
+		fprintf(stderr, "VERSION: %s\n", strerror(errno));
+		return -1;
+	}
+
+	printf("impl_id=%u impl_caps=0x%x gen_caps=0x%x\n",
+	       vers.impl_id, vers.impl_caps, vers.gen_caps);
+
+	if (vers.impl_id != TEE_IMPL_ID_QSEECOM)
+		printf("  ! expected impl_id 5 (TEE_IMPL_ID_QSEECOM)\n");
+
+	return 0;
+}
+
+static int open_session(int fd, const char *app)
+{
+	struct {
+		struct tee_ioctl_open_session_arg arg;
+		struct tee_ioctl_param params[1];
+	} buf = {};
+	struct tee_ioctl_buf_data bd;
+	struct shm name;
+
+	/* Only the fingerprint TA: never keymaster64, gatekeeper or anything else. */
+	if (strcmp(app, GF_TA_NAME)) {
+		fprintf(stderr, "REFUSED: this build only talks to '%s', not '%s'\n",
+			GF_TA_NAME, app);
+		exit(97);
+	}
+
+	if (shm_alloc(fd, 64, &name))
+		return -1;
+
+	strncpy(name.va, app, 63);
+
+	/*
+	 * Read the name back through our own mapping immediately before the
+	 * ioctl. If this prints the name and the driver still reports an empty
+	 * one, the two views of the buffer are not coherent.
+	 */
+	{
+		unsigned char *n = name.va;
+
+		printf("name shm id=%d readback: %02x %02x %02x %02x %02x %02x '%s'\n",
+		       name.id, n[0], n[1], n[2], n[3], n[4], n[5],
+		       (char *)name.va);
+	}
+
+	buf.arg.num_params = 1;
+	buf.params[0].attr = TEE_IOCTL_PARAM_ATTR_TYPE_MEMREF_INPUT;
+	buf.params[0].a = 0;
+	buf.params[0].b = strlen(app) + 1;
+	buf.params[0].c = name.id;
+
+	bd.buf_ptr = (uintptr_t)&buf;
+	bd.buf_len = sizeof(buf);
+
+	if (ioctl(fd, TEE_IOC_OPEN_SESSION, &bd)) {
+		fprintf(stderr, "OPEN_SESSION('%s'): %s\n", app,
+			strerror(errno));
+		return -1;
+	}
+
+	printf("session=%u (app '%s') ret=0x%x\n", buf.arg.session, app,
+	       buf.arg.ret);
+
+	return buf.arg.session;
+}
+
+/*
+ * The codes the application actually hands back, from its own gf_strerror()
+ * table (see ENUMS-GOODIX-TA.md). Only the ones a run here can produce are
+ * listed; anything else prints as a bare number.
+ */
+static const char *gf_strerror(uint32_t err)
+{
+	static const struct { uint32_t code; const char *name; } tbl[] = {
+		{ 0,    "GF_SUCCESS" },
+		{ 1001, "GF_ERROR_BAD_PARAMS" },
+		{ 1002, "GF_ERROR_NO_MEMORY" },
+		{ 1011, "GF_ERROR_ACQUIRED_PARTIAL" },
+		{ 1013, "GF_ERROR_DUPLICATE_FINGER" },
+		{ 1023, "GF_ERROR_SPI_TRANSFER_ERROR" },
+		{ 1033, "GF_ERROR_OPEN_SECURE_OBJECT_FAILED" },
+		{ 1035, "GF_ERROR_WRITE_SECURE_OBJECT_FAILED" },
+		{ 1036, "GF_ERROR_READ_SECURE_OBJECT_FAILED" },
+		{ 1045, "GF_ERROR_DUPLICATE_AREA" },
+		{ 1047, "GF_ERROR_FINGER_NOT_EXIST" },
+		{ 1049, "GF_ERROR_TA_DEAD" },
+		{ 1056, "GF_ERROR_INVALID_CHALLENGE" },
+		{ 1057, "GF_ERROR_UNTRUSTED_ENROLL" },
+		{ 1062, "GF_ERROR_SENSOR_NOT_AVAILABLE" },
+		{ 1064, "GF_ERROR_MATCH_FAIL_AND_RETRY" },
+		{ 1070, "GF_ERROR_UNKNOWN_CMD" },
+		{ 1088, "GF_ERROR_NO_GROUP_ID" },
+		{ 1094, "GF_ERROR_TOO_FAST" },
+	};
+	size_t i;
+
+	for (i = 0; i < sizeof(tbl) / sizeof(tbl[0]); i++)
+		if (tbl[i].code == err)
+			return tbl[i].name;
+
+	return "";
+}
+
+/* Logdump level put in every request header, from GF_LOGDUMP. */
+static uint32_t gf_logdump_level;
+
+/* Arm AUTHENTICATE rather than ENROLL for the capture window. */
+static int do_auth;
+
+/* Unenrol one finger: --remove <fid>. */
+static int do_enumerate;
+static int do_remove;
+static uint32_t remove_fid;
+
+/*
+ * Where progress markers go (--outdir or $GF_OUTDIR). Not the TA's own store:
+ * the supplicant roots that at FS_ROOT and only ever writes below data/ and
+ * persist/ there.
+ */
+static const char *gf_outdir = "/var/lib/goodix-fp/harness";
+
+/*
+ * Raw IRQ payloads can hold fingerprint images. They are written only when
+ * --save-frames <dir> names a directory on tmpfs; never by default.
+ */
+static const char *gf_frames_dir;
+
+static void mark(const char *fmt, ...)
+	__attribute__((format(printf, 1, 2)));
+
+/* Refuse, and end the process, on anything outside the stage-6 command set. */
+static void gf_guard(uint32_t cls, uint32_t cmd)
+{
+	size_t i;
+
+	if (cls != 1) {
+		fprintf(stderr, "REFUSED: command class %u (cmd %u): only class 1 "
+			"is allowed\n", cls, cmd);
+		mark("guard: refused class %u cmd %u", cls, cmd);
+		exit(97);
+	}
+
+	for (i = 0; i < sizeof(gf_forbidden_cmds) / sizeof(gf_forbidden_cmds[0]); i++)
+		if (gf_forbidden_cmds[i] == cmd) {
+			fprintf(stderr, "REFUSED: command %u is forbidden\n", cmd);
+			mark("guard: refused forbidden cmd %u", cmd);
+			exit(97);
+		}
+
+	for (i = 0; i < sizeof(gf_allowed_cmds) / sizeof(gf_allowed_cmds[0]); i++)
+		if (gf_allowed_cmds[i] == cmd)
+			return;
+
+	fprintf(stderr, "REFUSED: command %u is not on the stage-6 allow-list\n",
+		cmd);
+	mark("guard: refused cmd %u (not allowed)", cmd);
+	exit(97);
+}
+
+/*
+ * The Goodix request header: token at +8, class at +12, command at +32,
+ * payload length at +36. Offset 0 is left alone -- it takes the *physical*
+ * address of the payload buffer, which only the kernel can fill in, and which
+ * the application dereferences in the secure world without checking it.
+ * Sending a request with zero there resets the machine.
+ */
+static void build_cmd(uint8_t *req, uint32_t cls, uint32_t cmd, uint32_t plen)
+{
+	static uint32_t token;
+	struct timespec ts;
+	uint64_t ms = 0;
+
+	/*
+	 * Milliseconds since local midnight, not since the epoch. Headers
+	 * captured from the vendor CA under Android decode to the time of day of
+	 * the command they belonged to; an epoch value is ~1.7e12 and does not
+	 * fit the field's observed magnitude.
+	 */
+	if (!clock_gettime(CLOCK_REALTIME, &ts)) {
+		time_t secs = ts.tv_sec;
+		struct tm tm;
+
+		if (localtime_r(&secs, &tm))
+			ms = ((uint64_t)tm.tm_hour * 3600 + tm.tm_min * 60 +
+			      tm.tm_sec) * 1000 + ts.tv_nsec / 1000000;
+	}
+
+	memset(req, 0, 128);
+
+	/* +0 is the payload address, left for the kernel to patch in. */
+	*(uint32_t *)(req + 8) = ++token;
+	*(uint32_t *)(req + 12) = cls;
+	*(uint64_t *)(req + 16) = ms;		/* milliseconds since epoch */
+	/*
+	 * Logdump level. Android sends 0 and the vendor client's log readout is
+	 * stubbed -- gf_ca_get_logbuf_length is "mov w0, wzr; ret" -- but the
+	 * application itself is full of log code, so it is worth asking whether
+	 * a non-zero level makes it say something. GF_LOGDUMP overrides it.
+	 */
+	*(uint32_t *)(req + 24) = gf_logdump_level;
+	*(uint32_t *)(req + 32) = cmd;
+	*(uint32_t *)(req + 36) = plen;
+}
+
+/*
+ * Send one command, with the payload buffer's physical address patched into
+ * the request by the kernel: parameters 2 and 3 say "write the address of this
+ * buffer, four bytes wide, at offset 0".
+ */
+/*
+ * As invoke(), but the caller supplies the payload to send and gets the
+ * payload back. Commands that carry arguments -- ENROLL and its challenge,
+ * above all -- need both.
+ */
+static int invoke_cls(int fd, uint32_t session, uint32_t cls, uint32_t cmd,
+		      size_t payload_len, const void *in, void *out);
+
+/*
+ * The command class selects which dispatch table inside the application handles
+ * the opcode: 1 is the normal path, 2 CA-level operations, 3 factory test, 4
+ * image and template dump. Classes 1 and 3 share the GF_CMD_* number space, so
+ * the same opcode can mean different things -- GF_CMD_IRQ is reachable from
+ * both, and the GF_CMD_TEST_* block answers UNKNOWN_CMD on class 1 because it
+ * belongs to 3.
+ */
+static int invoke_pl(int fd, uint32_t session, uint32_t cmd, size_t payload_len,
+		     const void *in, void *out)
+{
+	return invoke_cls(fd, session, 1, cmd, payload_len, in, out);
+}
+
+static int invoke(int fd, uint32_t session, uint32_t cmd, size_t payload_len)
+{
+	return invoke_pl(fd, session, cmd, payload_len, NULL, NULL);
+}
+
+static int invoke_cls(int fd, uint32_t session, uint32_t cls, uint32_t cmd,
+		      size_t payload_len, const void *in, void *out)
+{
+	struct {
+		struct tee_ioctl_invoke_arg arg;
+		struct tee_ioctl_param params[4];
+	} buf = {};
+	struct tee_ioctl_buf_data bd;
+	struct shm sb = {}, payload = {};
+	uint32_t status, exc;
+
+	/* Before anything is allocated or sent. Exits on a refused command. */
+	gf_guard(cls, cmd);
+
+	/*
+	 * Request and response go in *one* buffer, the response following the
+	 * 128-byte request header, which is how libgf_ca lays it out. Passing
+	 * two separate allocations is what the first attempt did, and the
+	 * machine reset.
+	 */
+	if (shm_alloc(fd, 4096, &sb))
+		return -1;
+	if (shm_alloc(fd, payload_len, &payload)) {
+		shm_free(&sb);
+		return -1;
+	}
+
+	build_cmd(sb.va, cls, cmd, payload_len);
+
+	/*
+	 * Poison the response area. The driver copies only the first req_size
+	 * bytes of this buffer into TZ memory, so this never reaches the secure
+	 * world; it only tells us whether the copy back over it happened. Zeros
+	 * afterwards mean the driver did write, and TZ returned zeros. Poison
+	 * still there means nothing was written back at all.
+	 */
+	memset((uint8_t *)sb.va + 128, 0xAA, 64);
+
+	if (in)
+		memcpy(payload.va, in, payload_len);
+
+	/*
+	 * Nothing is poisoned. It is tempting to fill the response area so an
+	 * untouched buffer cannot be misread as "status 0", but the shared
+	 * buffer belongs to the protocol, not to us: poisoning the payload fed
+	 * DETECT_SENSOR garbage and reset the machine, and poisoning the
+	 * response area correlates with the resets that followed. The path
+	 * that works leaves the whole buffer zeroed, so do exactly that and
+	 * treat an all-zero answer as ambiguous rather than as success.
+	 */
+
+	{
+		unsigned char *b = sb.va;
+
+		printf("sb id=%d readback: +0=%02x%02x%02x%02x +8=%02x%02x%02x%02x "
+		       "+12=%02x%02x%02x%02x +32=%02x%02x%02x%02x +36=%02x%02x%02x%02x\n",
+		       sb.id, b[0], b[1], b[2], b[3], b[8], b[9], b[10], b[11],
+		       b[12], b[13], b[14], b[15], b[32], b[33], b[34], b[35],
+		       b[36], b[37], b[38], b[39]);
+	}
+
+	buf.arg.func = 0;
+	buf.arg.session = session;
+	buf.arg.num_params = 4;
+
+	buf.params[0].attr = TEE_IOCTL_PARAM_ATTR_TYPE_MEMREF_INPUT;
+	buf.params[0].a = 0;
+	buf.params[0].b = 128;
+	buf.params[0].c = sb.id;
+
+	buf.params[1].attr = TEE_IOCTL_PARAM_ATTR_TYPE_MEMREF_OUTPUT;
+	buf.params[1].a = 128;
+	buf.params[1].b = 64;
+	buf.params[1].c = sb.id;
+
+	/* Patch the payload address in at offset 0, four bytes wide. */
+	buf.params[2].attr = TEE_IOCTL_PARAM_ATTR_TYPE_VALUE_INPUT;
+	buf.params[2].a = 0;
+	buf.params[2].b = 4;
+
+	buf.params[3].attr = TEE_IOCTL_PARAM_ATTR_TYPE_MEMREF_INOUT;
+	buf.params[3].b = payload_len;
+	buf.params[3].c = payload.id;
+
+	bd.buf_ptr = (uintptr_t)&buf;
+	bd.buf_len = sizeof(buf);
+
+	if (ioctl(fd, TEE_IOC_INVOKE, &bd)) {
+		fprintf(stderr, "INVOKE(cmd %u): %s\n", cmd, strerror(errno));
+		shm_free(&payload);
+		shm_free(&sb);
+		return -1;
+	}
+
+	status = *(uint32_t *)((uint8_t *)sb.va + 128);
+	exc = *(uint32_t *)((uint8_t *)sb.va + 132);
+	printf("invoke class %u cmd %u: status=%u %s aux=0x%x%s\n", cls, cmd,
+	       status, gf_strerror(status),
+	       *(uint32_t *)((uint8_t *)sb.va + 132),
+	       (!status && !*(uint32_t *)((uint8_t *)sb.va + 128)) ?
+	       "  <-- all zero, may be untouched" : "");
+
+	/*
+	 * The status was being read from +128+4 on the assumption that the reply
+	 * lands there. A deliberately corrupted challenge, which the application
+	 * answers 1056, still read 0 from that offset -- so dump both regions and
+	 * find where the answer really goes.
+	 */
+	{
+		unsigned char *r = (unsigned char *)sb.va + 128;
+		unsigned char *q = payload.va;
+		size_t k;
+
+		printf("  params[1] back: a=%llu b=%llu c=%llu   params[3] back: b=%llu\n",
+	       (unsigned long long)buf.params[1].a,
+	       (unsigned long long)buf.params[1].b,
+	       (unsigned long long)buf.params[1].c,
+	       (unsigned long long)buf.params[3].b);
+	printf("  arg.ret=0x%x arg.ret_origin=0x%x  buf+128=%u  buf+132=%u\n",
+	       buf.arg.ret, buf.arg.ret_origin,
+	       *(uint32_t *)((uint8_t *)sb.va + 128),
+	       *(uint32_t *)((uint8_t *)sb.va + 132));
+	printf("  RSP[0..63]:");
+		for (k = 0; k < 64; k++)
+			printf("%s%02x", (k % 16) ? " " : "\n    ", r[k]);
+		printf("\n  PAYLOAD[0..%zu]:", payload_len > 256 ? 256 : payload_len);
+		for (k = 0; k < 256 && k < payload_len; k++)
+			printf("%s%02x", (k % 16) ? " " : "\n    ", q[k]);
+		printf("\n");
+	}
+
+	/* Per-command bodies start at GF_BODY, after the opaque TA header. */
+	if (payload_len >= GF_BODY + 12)
+		printf("  payload +%d=0x%08x +%d=0x%08x +%d=0x%08x\n",
+		       GF_BODY, *(uint32_t *)((uint8_t *)payload.va + GF_BODY),
+		       GF_BODY + 4, *(uint32_t *)((uint8_t *)payload.va + GF_BODY + 4),
+		       GF_BODY + 8, *(uint32_t *)((uint8_t *)payload.va + GF_BODY + 8));
+
+	if (out)
+		memcpy(out, payload.va, payload_len);
+
+	/* Any printable strings the application left behind. */
+	if (payload_len > 200) {
+		unsigned char *p = payload.va;
+		size_t i, run = 0;
+
+		for (i = 100; i < payload_len && i < 800; i++) {
+			if (p[i] >= 32 && p[i] < 127) {
+				if (!run)
+					printf("  +%zu: \"", i);
+				run++;
+				putchar(p[i]);
+			} else if (run) {
+				printf("\"\n");
+				run = 0;
+			}
+		}
+		if (run)
+			printf("\"\n");
+	}
+
+	shm_free(&payload);
+	shm_free(&sb);
+
+	/*
+	 * A non-zero exception flag at +132 is how the vendor client detects a
+	 * dead application: it returns GF_ERROR_TA_DEAD instead of the status.
+	 */
+	if (exc && !getenv("GF_IGNORE_EXC")) {
+		printf("  !! TA exception flag 0x%x set: treating as %u %s\n", exc,
+		       GF_ERR_TA_DEAD, gf_strerror(GF_ERR_TA_DEAD));
+		mark("invoke: cmd %u TA exception flag 0x%x", cmd, exc);
+		return GF_ERR_TA_DEAD;
+	}
+
+	/*
+	 * Negative means the ioctl failed and nothing reached the secure world;
+	 * otherwise the application's own status comes back, 0 for success. This
+	 * used to return 0 whatever the secure world said, so callers written as
+	 * "if (invoke_pl(...))" only noticed a failed ioctl and walked straight
+	 * past a refusal.
+	 */
+	return (int)status;
+}
+
+/* mkdir -p, mode 0700; errors are left to the open that follows. */
+static void fs_mkdir_p(const char *dir)
+{
+	char tmp[512];
+	char *p;
+
+	snprintf(tmp, sizeof(tmp), "%s", dir);
+	for (p = tmp + 1; *p; p++) {
+		if (*p != '/')
+			continue;
+		*p = '\0';
+		mkdir(tmp, 0700);
+		*p = '/';
+	}
+	mkdir(tmp, 0700);
+}
+
+/*
+ * Leave a marker on disk before each step, flushed all the way down.
+ * A secure-world reset takes DRAM with it, so ramoops captures nothing and
+ * dmesg is gone; a file on UFS is what survives to say how far we got.
+ */
+static void mark(const char *fmt, ...)
+{
+	char path[512];
+	va_list ap;
+	FILE *f;
+
+	fs_mkdir_p(gf_outdir);
+	snprintf(path, sizeof(path), "%s/gf-progress.log", gf_outdir);
+	f = fopen(path, "a");
+	if (!f)
+		return;
+
+	va_start(ap, fmt);
+	vfprintf(f, fmt, ap);
+	va_end(ap);
+
+	fputc('\n', f);
+	fflush(f);
+	fsync(fileno(f));
+	fclose(f);
+}
+
+/*
+ * Dump a buffer, collapsing runs of identical lines to a single '*'.
+ *
+ * The request header carries a fixed-size path field, so anything the TA
+ * puts after it -- offsets, lengths -- sits several hundred bytes in. Dumping
+ * only the head hides exactly the fields worth having.
+ */
+static void dump_buf(const void *buf, size_t len)
+{
+	const uint8_t *p = buf;
+	int eliding = 0;
+	size_t i;
+
+	for (i = 0; i < len; i += 16) {
+		unsigned int j;
+
+		if (i && !memcmp(p + i, p + i - 16, 16)) {
+			if (!eliding) {
+				printf("  *\n");
+				eliding = 1;
+			}
+			continue;
+		}
+		eliding = 0;
+
+		printf("  %04zx:", i);
+		for (j = 0; j < 16; j++)
+			printf(" %02x", p[i + j]);
+		printf("  |");
+		for (j = 0; j < 16; j++)
+			printf("%c", (p[i + j] >= 32 && p[i + j] < 127) ?
+				     p[i + j] : '.');
+		printf("|\n");
+	}
+}
+
+/*
+ * Paths to answer with success rather than failure, matched as a substring.
+ *
+ * The point is to find out what the application does next. Every request so
+ * far has been failed, so the protocol has only ever been seen in its first
+ * step; answering one of them should reveal the second. The buffer is left
+ * exactly as it arrived, which is deliberate -- everything past the path is
+ * zero, so whatever length field the application reads back reads as zero,
+ * which is a truthful "empty" rather than a garbage size it might try to act
+ * on.
+ */
+static const char *supp_ok_match;
+
+/*
+ * Listener 10 -- the file system service. See docs/03-listener-services.md.
+ *
+ * Descriptor-based: only path-taking ops carry a path, and everything after an
+ * open refers to the descriptor returned in the reply. In practice this
+ * listener only ever sees existence probes; the data crosses gpfs below.
+ *
+ * Request:
+ *
+ *   +0      u32   operation
+ *   +4      char  path[256]       (path-taking ops: open, creat, lstat, ...)
+ *   +260    u32   open flags      (open; bit 6 is O_CREAT)
+ *   +260    u32   mode            (creat, mkdir)
+ *
+ *   +4      s32   fd              (fd-based ops: read, write, close, lseek)
+ *   +8      u32   count           (read)
+ *   +8            data            (write)
+ *   +8      s32   offset          (lseek)
+ *   +12     u32   whence          (lseek)
+ *   +20008  u32   count           (write)
+ *
+ * Reply, written over the head of the same buffer:
+ *
+ *   +0      u32   the operation, echoed back
+ *   +4      s32   result: the fd for an open, a byte count for read and
+ *                 write, 0 for success, or -1 on failure
+ *   +4            data            (read)
+ *   +20004  s32   bytes read      (read)
+ */
+#define FS_OP		0
+#define FS_PATH		4
+#define FS_PATH_MAX	256
+#define FS_OPEN_FLAGS	260
+#define FS_MODE		260
+
+#define FS_FD		4
+#define FS_ARG		8
+#define FS_WHENCE	12
+#define FS_WRITE_COUNT	20008
+
+#define FS_RSP_OP	0
+#define FS_RSP_RET	4
+#define FS_RSP_DATA	4
+#define FS_RSP_NREAD	20004
+#define FS_RSP_MAX	20000
+
+#define FS_OP_OPEN	0x0202
+#define FS_OP_OPENAT	0x0203
+#define FS_OP_UNLINKAT	0x0204
+#define FS_OP_FCNTL	0x0205
+#define FS_OP_CREAT	0x0206
+#define FS_OP_READ	0x0207
+#define FS_OP_WRITE	0x0208
+#define FS_OP_CLOSE	0x0209
+#define FS_OP_LSEEK	0x020a
+#define FS_OP_LINK	0x020b
+#define FS_OP_UNLINK	0x020c
+#define FS_OP_RMDIR	0x020d
+#define FS_OP_FSTAT	0x020e
+#define FS_OP_LSTAT	0x020f
+#define FS_OP_MKDIR	0x0210
+#define FS_OP_TESTDIR	0x0211
+#define FS_OP_TELLDIR	0x0212
+#define FS_OP_REMOVE	0x0213
+#define FS_OP_CHOWN_CHMOD 0x0214
+#define FS_OP_UNUSED	0x0215
+#define FS_OP_FSYNC	0x0216
+#define FS_OP_RENAME	0x0217
+#define FS_OP_FREE_SPACE 0x0218
+#define FS_OP_DIR_OPEN	0x0219
+#define FS_OP_DIR_READ	0x021a
+#define FS_OP_DIR_CLOSE	0x021b
+#define FS_OP_GETERR	0x021c	/* not a readdir: hands back the last errno */
+#define FS_OP_SHUTDOWN	0x021d
+
+/*
+ * Where the service is rooted. The application asks for Android paths that do
+ * not exist here -- /data/vendor/fpdump, /persist/data -- so they are served
+ * from below this directory rather than taken literally.
+ */
+#define FS_ROOT		"/var/lib/goodix-fp"
+
+static void fs_path(char *out, size_t out_len, const char *req)
+{
+	snprintf(out, out_len, "%s%s%s", FS_ROOT, req[0] == '/' ? "" : "/", req);
+}
+
+/* Where the service is rooted; a pristine copy of every write lands here too. */
+#define FS_CAP_DIR	FS_ROOT "/captured-writes"
+
+/* Create every parent directory of path, ignoring those that exist. */
+static void fs_mkparents(const char *path)
+{
+	char tmp[512];
+	char *p;
+
+	snprintf(tmp, sizeof(tmp), "%s", path);
+	for (p = tmp + 1; *p; p++) {
+		if (*p != '/')
+			continue;
+		*p = '\0';
+		mkdir(tmp, 0755);
+		*p = '/';
+	}
+}
+
+/*
+ * Keep a numbered, untouched copy of the payload the TA handed us -- this is
+ * the auto-generated base/calibration, the artefact worth having off the
+ * device. The counter keeps successive base updates from clobbering each other.
+ */
+static void fs_capture_write(uint32_t op, const char *req_path, uint32_t off,
+			     const void *data, uint32_t len)
+{
+	static int seq;
+	char cap[600];
+	FILE *f;
+
+	/*
+	 * q706f: off unless GF_CAPTURE_WRITES is set. From stage 6 on these
+	 * writes are sealed templates, and a second copy outside fpdata/ would
+	 * survive a REMOVE and make the undo incomplete.
+	 */
+	if (!getenv("GF_CAPTURE_WRITES"))
+		return;
+
+	mkdir(FS_CAP_DIR, 0700);
+	snprintf(cap, sizeof(cap), "%s/%03d-op%04x.bin", FS_CAP_DIR, seq, op);
+	f = fopen(cap, "wb");
+	if (f) {
+		fchmod(fileno(f), 0600);
+		fwrite(data, 1, len, f);
+		fclose(f);
+		printf("  captured -> %s (%u bytes, req path %s off %u)\n",
+		       cap, len, req_path, off);
+	}
+	seq++;
+}
+
+/*
+ * Which path each descriptor was opened for. The protocol itself does not need
+ * this -- everything after an open is addressed by fd -- but a log that names
+ * files is worth a great deal more than one full of bare numbers, and the write
+ * capture wants somewhere to file its payload.
+ */
+#define FS_MAX_FD	64
+static char *fs_fd_path[FS_MAX_FD];
+
+static void fs_fd_remember(int fd, const char *path)
+{
+	if (fd < 0 || fd >= FS_MAX_FD)
+		return;
+	free(fs_fd_path[fd]);
+	fs_fd_path[fd] = strdup(path);
+}
+
+static const char *fs_fd_name(int fd)
+{
+	if (fd < 0 || fd >= FS_MAX_FD || !fs_fd_path[fd])
+		return "?";
+	return fs_fd_path[fd];
+}
+
+/*
+ * The errno of the last failed operation, returned by op 0x021c. The
+ * application asks after every failure and the answer decides what it does
+ * next: ENOENT means "create it", anything else means give up.
+ */
+static int fs_last_errno;
+
+/*
+ * Answer with {op, result}. The listener always succeeds at the transport
+ * level, exactly as libdrmfs does; a failure is reported in the result word,
+ * not by refusing the request. Refusing at the transport level -- what this did
+ * before -- tells the application nothing about what went wrong.
+ */
+static int fs_reply(uint8_t *buf, uint32_t op, int32_t ret)
+{
+	*(uint32_t *)(buf + FS_RSP_OP) = op;
+	*(int32_t *)(buf + FS_RSP_RET) = ret;
+	return 0;
+}
+
+/*
+ * Answer a failure. The result word carries the *raw libc return* -- -1 -- and
+ * not a negative errno: libdrmfs stores what open() and friends returned, and
+ * the errno travels separately via 0x021c. Getting this wrong would hand the
+ * application -2 where it expects -1.
+ */
+static int fs_fail(uint8_t *buf, uint32_t op, int32_t ret)
+{
+	fs_last_errno = errno;
+	return fs_reply(buf, op, ret);
+}
+
+/* As above, for the ops whose result is just "did it work". */
+static int fs_reply_rc(uint8_t *buf, uint32_t op, int rc)
+{
+	if (rc < 0)
+		return fs_fail(buf, op, rc);
+	return fs_reply(buf, op, rc);
+}
+
+
+/*
+ * Listener 28672 -- the GP file system, where every read, write and delete of a
+ * sealed object happens. See docs/03-listener-services.md.
+ *
+ * The opcode encodes both the operation and which base directory to resolve
+ * against:
+ *
+ *   op % 4 == 0  read      op / 4 == 0  resolve automatically
+ *   op % 4 == 1  write     op / 4 == 1  force the data path
+ *   op % 4 == 2  delete    op / 4 == 2  force the persist path
+ *   op % 4 == 3  rename
+ *   op == 12     GPFS version query; returns version 2
+ *
+ * We serve every base the same way -- rooted under FS_ROOT, exactly as listener
+ * 10 does -- because the names the application sends are absolute Android paths
+ * and gpfs special-cases those to be taken as-is.
+ *
+ * Request:
+ *
+ *   +0      u32   operation
+ *   +4      char  name[256]     NUL-terminated; the old name for a rename
+ *   +0x104  s32   offset        read/write seek position
+ *   +0x104  char  name[256]     rename only: the new name
+ *   +0x108  u32   length        bytes wanted (read) or supplied (write)
+ *   +0x10c  u32   backup        write only: also keep a .bak copy
+ *   +0x110        data          write payload
+ *
+ * Reply, over the head of the same buffer:
+ *
+ *   +0      u32   the operation, echoed
+ *   +4      s32   0, or errno
+ *   +8      u32   bytes read or written
+ *   +12           data          read only, up to 512000 bytes
+ *
+ * There is no errno opcode here; unlike listener 10, failures are reported
+ * inline. A write is expected to copy the existing object to <name>.bak first.
+ */
+#define GPFS_LISTENER		28672
+#define GPFS_BUF_SIZE		0x7e000
+
+#define GP_OP			0
+#define GP_NAME			4
+#define GP_NAME_MAX		256
+#define GP_OFFSET		0x104
+#define GP_NAME2		0x104
+#define GP_LENGTH		0x108
+#define GP_BACKUP		0x10c
+#define GP_DATA			0x110
+
+#define GP_RSP_OP		0
+#define GP_RSP_RET		4
+#define GP_RSP_COUNT		8
+#define GP_RSP_DATA		12
+#define GP_READ_MAX		512000
+
+/* Copy path to path.bak, best effort -- the vendor does this before a write. */
+static void gp_backup(const char *path)
+{
+	char bak[600];
+	char buf[8192];
+	int in, out;
+	ssize_t n;
+
+	in = open(path, O_RDONLY);
+	if (in < 0)
+		return;
+
+	snprintf(bak, sizeof(bak), "%s.bak", path);
+	out = open(bak, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+	if (out < 0) {
+		close(in);
+		return;
+	}
+
+	while ((n = read(in, buf, sizeof(buf))) > 0)
+		if (write(out, buf, n) != n)
+			break;
+
+	close(in);
+	close(out);
+}
+
+/* Serve one gpfs request in place. Always answers; failures go in the reply. */
+static int gpfs_serve(uint8_t *buf)
+{
+	char path[512], path2[512];
+	uint32_t op, len;
+	int32_t off;
+	ssize_t n;
+	int fd, rc;
+
+	op = *(uint32_t *)(buf + GP_OP);
+	buf[GP_NAME + GP_NAME_MAX - 1] = '\0';
+	fs_path(path, sizeof(path), (const char *)(buf + GP_NAME));
+
+	if (op > 12) {
+		printf("  gpfs op %u out of range\n", op);
+		*(uint32_t *)(buf + GP_RSP_OP) = op;
+		*(int32_t *)(buf + GP_RSP_RET) = -1;
+		return 0;
+	}
+
+	if (op == 12) {
+		printf("  gpfs version -> 2\n");
+		*(uint32_t *)(buf + GP_RSP_OP) = op;
+		*(int32_t *)(buf + GP_RSP_RET) = 2;
+		*(uint32_t *)(buf + GP_RSP_COUNT) = 0;
+		return 0;
+	}
+
+	switch (op % 4) {
+	case 0:					/* read */
+		off = *(int32_t *)(buf + GP_OFFSET);
+		len = *(uint32_t *)(buf + GP_LENGTH);
+		if (len > GP_READ_MAX)
+			len = GP_READ_MAX;
+
+		fd = open(path, O_RDONLY);
+		if (fd < 0) {
+			printf("  gpfs[%u] read  %s -> %s\n", op, path, strerror(errno));
+			*(uint32_t *)(buf + GP_RSP_OP) = op;
+			*(int32_t *)(buf + GP_RSP_RET) = errno;
+			*(uint32_t *)(buf + GP_RSP_COUNT) = 0;
+			return 0;
+		}
+
+		n = pread(fd, buf + GP_RSP_DATA, len, off);
+		close(fd);
+
+		printf("  gpfs[%u] read  %s off=%d want=%u got=%zd\n",
+		       op, path, off, len, n);
+		*(uint32_t *)(buf + GP_RSP_OP) = op;
+		*(int32_t *)(buf + GP_RSP_RET) = n < 0 ? errno : 0;
+		*(uint32_t *)(buf + GP_RSP_COUNT) = n < 0 ? 0 : (uint32_t)n;
+		return 0;
+
+	case 1:					/* write */
+		off = *(int32_t *)(buf + GP_OFFSET);
+		len = *(uint32_t *)(buf + GP_LENGTH);
+		if (len > GP_READ_MAX)
+			len = GP_READ_MAX;
+
+		fs_mkparents(path);
+		if (*(uint32_t *)(buf + GP_BACKUP))
+			gp_backup(path);
+
+		fs_capture_write(op, (const char *)(buf + GP_NAME), off,
+				 buf + GP_DATA, len);
+
+		fd = open(path, O_WRONLY | O_CREAT, 0644);
+		if (fd < 0) {
+			printf("  gpfs[%u] write %s -> %s\n", op, path, strerror(errno));
+			*(uint32_t *)(buf + GP_RSP_OP) = op;
+			*(int32_t *)(buf + GP_RSP_RET) = errno;
+			*(uint32_t *)(buf + GP_RSP_COUNT) = 0;
+			return 0;
+		}
+
+		n = pwrite(fd, buf + GP_DATA, len, off);
+		if (off == 0 && n > 0)
+			rc = ftruncate(fd, n);
+		close(fd);
+
+		printf("  gpfs[%u] write %s off=%d len=%u wrote=%zd%s\n", op, path,
+		       off, len, n,
+		       *(uint32_t *)(buf + GP_BACKUP) ? " (+bak)" : "");
+		*(uint32_t *)(buf + GP_RSP_OP) = op;
+		*(int32_t *)(buf + GP_RSP_RET) = n < 0 ? errno : 0;
+		*(uint32_t *)(buf + GP_RSP_COUNT) = n < 0 ? 0 : (uint32_t)n;
+		return 0;
+
+	case 2:					/* delete */
+		rc = unlink(path);
+		if (rc && errno == EISDIR)
+			rc = rmdir(path);
+		printf("  gpfs[%u] del   %s -> %s\n", op, path,
+		       rc ? strerror(errno) : "ok");
+		*(uint32_t *)(buf + GP_RSP_OP) = op;
+		*(int32_t *)(buf + GP_RSP_RET) = rc ? errno : 0;
+		return 0;
+
+	default:				/* rename */
+		buf[GP_NAME2 + GP_NAME_MAX - 1] = '\0';
+		fs_path(path2, sizeof(path2), (const char *)(buf + GP_NAME2));
+		fs_mkparents(path2);
+		rc = rename(path, path2);
+		printf("  gpfs[%u] move  %s -> %s : %s\n", op, path, path2,
+		       rc ? strerror(errno) : "ok");
+		*(uint32_t *)(buf + GP_RSP_OP) = op;
+		*(int32_t *)(buf + GP_RSP_RET) = rc ? errno : 0;
+		return 0;
+	}
+}
+
+/* Serve one request in place. Returns 0 once a reply has been written. */
+static int fs_serve(uint8_t *buf)
+{
+	char path[512], path2[512];
+	uint32_t op, count, flags;
+	int fd, rc;
+	ssize_t n;
+
+	op = *(uint32_t *)(buf + FS_OP);
+	buf[FS_PATH + FS_PATH_MAX - 1] = '\0';
+	fs_path(path, sizeof(path), (const char *)(buf + FS_PATH));
+
+	switch (op) {
+	case FS_OP_OPEN:
+		flags = *(uint32_t *)(buf + FS_OPEN_FLAGS);
+		/*
+		 * The TA says for itself whether it means to create -- bit 6,
+		 * O_CREAT -- so there is nothing left to guess at here. SAVE
+		 * creating its secure objects is the whole point; refusing that
+		 * open is what used to come back as
+		 * GF_ERROR_WRITE_SECURE_OBJECT_FAILED.
+		 */
+		if (flags & O_CREAT)
+			fs_mkparents(path);
+
+		fd = open(path, (int)flags, 0644);
+		if (fd < 0) {
+			printf("  open  %s flags=0x%x -> %s\n", path, flags,
+			       strerror(errno));
+			return fs_fail(buf, op, -1);
+		}
+
+		fs_fd_remember(fd, path);
+		printf("  open  %s flags=0x%x -> fd %d\n", path, flags, fd);
+		return fs_reply(buf, op, fd);
+
+	case FS_OP_CREAT:
+		fs_mkparents(path);
+		flags = *(uint32_t *)(buf + FS_MODE);
+		fd = creat(path, (mode_t)flags);
+		if (fd < 0) {
+			printf("  creat %s mode=0%o -> %s\n", path, flags,
+			       strerror(errno));
+			return fs_fail(buf, op, -1);
+		}
+
+		fs_fd_remember(fd, path);
+		printf("  creat %s mode=0%o -> fd %d\n", path, flags, fd);
+		return fs_reply(buf, op, fd);
+
+	case FS_OP_READ:
+		fd = *(int32_t *)(buf + FS_FD);
+		count = *(uint32_t *)(buf + FS_ARG);
+		if (count > FS_RSP_MAX)
+			count = FS_RSP_MAX;
+
+		/*
+		 * A read answers with the data where the result word would
+		 * otherwise sit, and the count right at the end of the reply.
+		 * This is the one op whose reply is not eight bytes.
+		 */
+		n = read(fd, buf + FS_RSP_DATA, count);
+		if (n < 0)
+			fs_last_errno = errno;
+		*(uint32_t *)(buf + FS_RSP_OP) = op;
+		*(int32_t *)(buf + FS_RSP_NREAD) = (int32_t)n;
+
+		printf("  read  fd %d (%s) want=%u got=%zd\n", fd,
+		       fs_fd_name(fd), count, n);
+		return 0;
+
+	case FS_OP_WRITE:
+		fd = *(int32_t *)(buf + FS_FD);
+		count = *(uint32_t *)(buf + FS_WRITE_COUNT);
+		if (count > FS_RSP_MAX)
+			count = FS_RSP_MAX;
+
+		/*
+		 * Keep a pristine copy of everything the TA persists. These are
+		 * its sealed containers, and having them off the device is what
+		 * lets a later run be reasoned about rather than repeated.
+		 */
+		fs_capture_write(op, fs_fd_name(fd), 0, buf + FS_ARG, count);
+
+		n = write(fd, buf + FS_ARG, count);
+		printf("  write fd %d (%s) len=%u wrote=%zd\n", fd,
+		       fs_fd_name(fd), count, n);
+		if (n < 0)
+			return fs_fail(buf, op, -1);
+		return fs_reply(buf, op, (int32_t)n);
+
+	case FS_OP_CLOSE:
+		fd = *(int32_t *)(buf + FS_FD);
+		printf("  close fd %d (%s)\n", fd, fs_fd_name(fd));
+		rc = close(fd);
+		if (fd >= 0 && fd < FS_MAX_FD) {
+			free(fs_fd_path[fd]);
+			fs_fd_path[fd] = NULL;
+		}
+		return fs_reply_rc(buf, op, rc);
+
+	case FS_OP_LSEEK:
+		fd = *(int32_t *)(buf + FS_FD);
+		rc = (int)lseek(fd, *(int32_t *)(buf + FS_ARG),
+				(int)*(uint32_t *)(buf + FS_WHENCE));
+		printf("  lseek fd %d (%s) -> %d\n", fd, fs_fd_name(fd), rc);
+		return fs_reply_rc(buf, op, rc);
+
+	case FS_OP_FSYNC:
+		fd = *(int32_t *)(buf + FS_FD);
+		printf("  fsync fd %d (%s)\n", fd, fs_fd_name(fd));
+		return fs_reply_rc(buf, op, fsync(fd));
+
+	case FS_OP_UNLINK:
+		printf("  unlink %s\n", path);
+		return fs_reply_rc(buf, op, unlink(path));
+
+	case FS_OP_MKDIR:
+		fs_mkparents(path);
+		flags = *(uint32_t *)(buf + FS_MODE);
+		rc = mkdir(path, (mode_t)flags);
+		if (rc && errno == EEXIST)
+			rc = 0;
+		printf("  mkdir %s mode=0%o -> %d\n", path, flags, rc);
+		return fs_reply_rc(buf, op, rc);
+
+	case FS_OP_RENAME:
+		buf[260 + FS_PATH_MAX - 1] = '\0';
+		fs_path(path2, sizeof(path2), (const char *)(buf + 260));
+		printf("  rename %s -> %s\n", path, path2);
+		return fs_reply_rc(buf, op, rename(path, path2));
+
+	case FS_OP_GETERR:
+		/*
+		 * Asked after every failure, and the answer decides whether the
+		 * application creates the file or gives up. Plain positive
+		 * errno, straight out of the global libdrmfs keeps.
+		 */
+		printf("  errno? -> %d (%s)\n", fs_last_errno,
+		       strerror(fs_last_errno));
+		return fs_reply(buf, op, fs_last_errno);
+
+	case FS_OP_SHUTDOWN:
+		printf("  shutdown requested\n");
+		return fs_reply(buf, op, 0);
+
+	default:
+		/*
+		 * Dump anything not in the table. The opcode space is dense
+		 * (0x202..0x21d) and the ops left unimplemented here are the
+		 * fcntl, link, rmdir, stat, directory and free-space operations,
+		 * none of which the application has ever asked for. In particular,
+		 * fstat and lstat need Qualcomm's packed tz_stat reply rather than a
+		 * native struct stat. If any arrives, keep the request on record
+		 * rather than answering it with a guessed ABI.
+		 */
+		printf("  op 0x%04x UNIMPLEMENTED -- full request follows\n", op);
+		dump_buf(buf, SUPP_BUF_SIZE);
+		mark("supplicant: unimplemented op 0x%04x", op);
+		errno = ENOSYS;
+		return fs_fail(buf, op, -1);
+	}
+}
+
+/* Register a listener and serve requests until killed. */
+/*
+ * Serve every listener the application uses, from one process.
+ *
+ * This has to be one process: the driver keeps a single supplicant queue for
+ * the whole device, so two supplicants would steal each other's requests. The
+ * listener a request belongs to comes back in arg.func.
+ */
+struct supp_listener {
+	uint32_t id;
+	uint32_t bufsz;
+	struct shm sb;
+	int (*serve)(uint8_t *buf);
+};
+
+static int run_supplicant(uint32_t listener_id)
+{
+	struct supp_listener ls[2] = {
+		{ 10,		 SUPP_BUF_SIZE, {0}, fs_serve   },
+		{ GPFS_LISTENER, GPFS_BUF_SIZE, {0}, gpfs_serve },
+	};
+	unsigned int n = sizeof(ls) / sizeof(ls[0]), i;
+	struct {
+		struct tee_iocl_supp_recv_arg arg;
+		struct tee_ioctl_param params[2];
+	} recv = {};
+	struct {
+		struct tee_iocl_supp_send_arg arg;
+		struct tee_ioctl_param params[1];
+	} send = {};
+	struct tee_ioctl_buf_data bd;
+	int fd;
+
+	/* A single id still works, for probing one listener at a time. */
+	/* Only the two listeners this TA uses; never stand in for another one. */
+	if (listener_id && listener_id != 10 && listener_id != GPFS_LISTENER) {
+		fprintf(stderr, "REFUSED: listener %u is not served by this build\n",
+			listener_id);
+		return -1;
+	}
+
+	if (listener_id) {
+		for (i = 0; i < n; i++)
+			if (ls[i].id == listener_id) {
+				ls[0] = ls[i];
+				n = 1;
+				break;
+			}
+		if (n != 1) {
+			ls[0].id = listener_id;
+			ls[0].bufsz = SUPP_BUF_SIZE;
+			ls[0].serve = fs_serve;
+			n = 1;
+		}
+	}
+
+	fd = open(SUPP_DEV, O_RDWR);
+	if (fd < 0) {
+		fprintf(stderr, "open %s: %s\n", SUPP_DEV, strerror(errno));
+		return -1;
+	}
+
+	for (i = 0; i < n; i++) {
+		struct {
+			struct tee_ioctl_open_session_arg arg;
+			struct tee_ioctl_param params[2];
+		} sess = {};
+
+		if (shm_alloc(fd, ls[i].bufsz, &ls[i].sb))
+			return -1;
+
+		sess.arg.num_params = 2;
+		sess.params[0].attr = TEE_IOCTL_PARAM_ATTR_TYPE_VALUE_INPUT;
+		sess.params[0].a = ls[i].id;
+		sess.params[1].attr = TEE_IOCTL_PARAM_ATTR_TYPE_MEMREF_INOUT;
+		sess.params[1].a = 0;
+		sess.params[1].b = ls[i].bufsz;
+		sess.params[1].c = ls[i].sb.id;
+
+		bd.buf_ptr = (uintptr_t)&sess;
+		bd.buf_len = sizeof(sess);
+
+		if (ioctl(fd, TEE_IOC_OPEN_SESSION, &bd)) {
+			fprintf(stderr, "register listener %u: %s\n", ls[i].id,
+				strerror(errno));
+			return -1;
+		}
+
+		printf("listener %u registered (%u byte buffer)\n", ls[i].id,
+		       ls[i].bufsz);
+		mark("supplicant: listener %u registered", ls[i].id);
+	}
+	fflush(stdout);
+
+	for (;;) {
+		struct supp_listener *l = NULL;
+		int ok;
+
+		memset(&recv, 0, sizeof(recv));
+		recv.arg.num_params = 2;
+		bd.buf_ptr = (uintptr_t)&recv;
+		bd.buf_len = sizeof(recv);
+
+		if (ioctl(fd, TEE_IOC_SUPPL_RECV, &bd)) {
+			fprintf(stderr, "SUPPL_RECV: %s\n", strerror(errno));
+			return -1;
+		}
+
+		for (i = 0; i < n; i++)
+			if (ls[i].id == recv.arg.func)
+				l = &ls[i];
+
+		printf("=== request for listener %u ===\n", recv.arg.func);
+
+		if (!l) {
+			/*
+			 * Not ours. Answering would mean writing into a buffer
+			 * we do not own, so refuse it and say so.
+			 */
+			printf("  unregistered listener -- refusing\n");
+			mark("supplicant: unknown listener %u", recv.arg.func);
+		} else {
+			dump_buf(l->sb.va, l->bufsz > 0x5000 ? 0x120 : l->bufsz);
+		}
+
+		ok = 0;
+		if (l) {
+			if (supp_ok_match && !strcmp(supp_ok_match, "serve"))
+				ok = !l->serve(l->sb.va);
+			else
+				ok = supp_ok_match &&
+				     strstr((const char *)l->sb.va + FS_PATH,
+					    supp_ok_match) != NULL;
+		}
+
+		/*
+		 * params[0] of the receive carries which request this is. Echo
+		 * it back, or the driver cannot tell this answer from one that
+		 * overran the timeout and rejects it with ESTALE.
+		 *
+		 * It arrives as VALUE_INPUT and goes back as VALUE_OUTPUT:
+		 * directions are named for this process, and the core only
+		 * transfers a value marked the matching way in each direction.
+		 */
+		memset(&send, 0, sizeof(send));
+		send.arg.ret = ok ? 0 : 1;
+		send.arg.num_params = 1;
+		send.params[0].attr = TEE_IOCTL_PARAM_ATTR_TYPE_VALUE_OUTPUT;
+		send.params[0].a = recv.params[0].a;
+
+		bd.buf_ptr = (uintptr_t)&send;
+		bd.buf_len = sizeof(send);
+
+		if (ioctl(fd, TEE_IOC_SUPPL_SEND, &bd)) {
+			fprintf(stderr, "SUPPL_SEND: %s\n", strerror(errno));
+			return -1;
+		}
+
+		if (l)
+			printf("answered op 0x%04x -> %d\n",
+			       *(uint32_t *)((uint8_t *)l->sb.va + FS_RSP_OP),
+			       *(int32_t *)((uint8_t *)l->sb.va + FS_RSP_RET));
+		fflush(stdout);
+	}
+
+	return 0;
+}
+
+
+/*
+ * The bring-up sequence, in the order the HAL does it. INIT is the one that
+ * calls out to listener 10, so a supplicant has to be attached before this
+ * runs or TZ is left waiting.
+ */
+static int bringup(int fd, uint32_t session)
+{
+	static const struct {
+		uint32_t cmd;
+		size_t payload;
+		const char *name;
+	} seq[] = {
+		{ 1000, GF_DETECT_PAYLOAD, "DETECT_SENSOR" },
+		{ 1001, GF_INIT_PAYLOAD, "INIT" },
+		{ 1005, GF_INIT_FINISHED_PAYLOAD, "INIT_FINISHED" },
+		{ 1089, GF_DEVINFO_PAYLOAD, "GET_DEV_INFO" },
+	};
+	unsigned int i;
+
+	for (i = 0; i < sizeof(seq) / sizeof(seq[0]); i++) {
+		int rc;
+
+		mark("bringup: sending %s (%u, payload %zu)", seq[i].name,
+		     seq[i].cmd, seq[i].payload);
+		printf("--- %s ---\n", seq[i].name);
+		fflush(stdout);
+
+		rc = invoke(fd, session, seq[i].cmd, seq[i].payload);
+		if (rc < 0) {
+			mark("bringup: %s FAILED at ioctl", seq[i].name);
+			return -1;
+		}
+
+		/* Stage 6 does not build on a bring-up that was refused. */
+		if (rc) {
+			printf("  !! %s returned %d %s: stopping\n", seq[i].name,
+			       rc, gf_strerror(rc));
+			mark("bringup: %s status %d", seq[i].name, rc);
+			return rc;
+		}
+
+		mark("bringup: %s returned", seq[i].name);
+	}
+
+	mark("bringup: complete");
+
+	return 0;
+}
+
+/*
+ * Join the driver's netlink channel. The driver learns where to send events
+ * from the first message it receives, so one has to be sent before any
+ * interrupt will be delivered.
+ */
+static int gf_netlink_open(void)
+{
+	struct sockaddr_nl addr = {
+		.nl_family = AF_NETLINK,
+		.nl_pid = getpid(),
+	};
+	struct {
+		struct nlmsghdr hdr;
+		char body[16];
+	} msg = {};
+	struct sockaddr_nl kernel = { .nl_family = AF_NETLINK };
+	int s;
+
+	s = socket(AF_NETLINK, SOCK_RAW, GF_NETLINK_PROTO);
+	if (s < 0) {
+		fprintf(stderr, "netlink socket: %s\n", strerror(errno));
+		return -1;
+	}
+
+	if (bind(s, (struct sockaddr *)&addr, sizeof(addr))) {
+		fprintf(stderr, "netlink bind: %s\n", strerror(errno));
+		close(s);
+		return -1;
+	}
+
+	msg.hdr.nlmsg_len = NLMSG_LENGTH(sizeof(msg.body));
+	msg.hdr.nlmsg_pid = getpid();
+	msg.hdr.nlmsg_flags = 0;
+	strcpy(msg.body, "hello");
+
+	if (sendto(s, &msg, msg.hdr.nlmsg_len, 0, (struct sockaddr *)&kernel,
+		   sizeof(kernel)) < 0) {
+		fprintf(stderr, "netlink register: %s\n", strerror(errno));
+		close(s);
+		return -1;
+	}
+
+	printf("netlink %d registered (pid %d)\n", GF_NETLINK_PROTO, getpid());
+
+	return s;
+}
+
+/* Wait for one interrupt event. Returns 1 on an IRQ, 0 on timeout, -1 error. */
+static int gf_netlink_wait(int s, int timeout_ms)
+{
+	struct pollfd pfd = { .fd = s, .events = POLLIN };
+	char buf[512];
+	ssize_t n;
+	int ret;
+
+	/*
+	 * A signal must not end the window. poll() returning EINTR was treated
+	 * as a fatal error by the caller, which breaks out of the capture loop
+	 * -- so a stray SIGCHLD from a supplicant started alongside, or an
+	 * alarm, ended a capture after its first interrupt and made it look as
+	 * though the sensor had stopped reporting.
+	 */
+	do {
+		ret = poll(&pfd, 1, timeout_ms);
+	} while (ret < 0 && errno == EINTR);
+	if (ret <= 0)
+		return ret;
+
+	n = recv(s, buf, sizeof(buf), 0);
+	if (n < (ssize_t)sizeof(struct nlmsghdr))
+		return -1;
+
+	{
+		struct nlmsghdr *h = (struct nlmsghdr *)buf;
+		unsigned char *body = (unsigned char *)NLMSG_DATA(h);
+
+		if (body[0] == GF_NET_EVENT_IRQ)
+			return 1;
+
+		printf("netlink event %u (not an IRQ)\n", body[0]);
+	}
+
+	return 0;
+}
+
+/*
+ * Where the payload is non-zero, and the head of it. The application uses this
+ * buffer as its working area, so what it leaves behind between commands is the
+ * only visible record of what it did with a frame -- and the HAL reads almost
+ * nothing from it, so the interesting fields have to be found by comparing one
+ * interrupt against another rather than by reading the HAL.
+ */
+static void pl_summary(const uint8_t *pl, size_t len)
+{
+	size_t i, start = 0;
+	int inrun = 0, runs = 0;
+
+	printf("  payload head:");
+	for (i = 0; i < 48; i++)
+		printf("%s%02x", (i % 16) ? " " : "\n    ", pl[i]);
+	printf("\n");
+
+	for (i = 0; i < len; i++) {
+		if (pl[i] && !inrun) {
+			inrun = 1;
+			start = i;
+		} else if (!pl[i] && inrun) {
+			/* Tolerate short gaps so a run is not split by a zero. */
+			size_t j;
+
+			for (j = i; j < len && j < i + 32; j++)
+				if (pl[j])
+					break;
+			if (j < len && j < i + 32)
+				continue;
+			inrun = 0;
+			if (++runs <= 12)
+				printf("  nonzero %zu..%zu (%zu bytes)\n",
+				       start, i - 1, i - start);
+		}
+	}
+	if (inrun && ++runs <= 12)
+		printf("  nonzero %zu..%zu (%zu bytes)\n", start, len - 1,
+		       len - start);
+	if (runs > 12)
+		printf("  ... %d nonzero runs in total\n", runs);
+}
+
+/* Keep a frame for offline comparison; a stalled enrolment is a diff problem. */
+/*
+ * q706f: these payloads can contain fingerprint images. Off unless
+ * --save-frames names a tmpfs directory (checked in main()); the caller
+ * deletes them after the run. They must never reach the repo or a report.
+ */
+static void pl_save(const uint8_t *pl, size_t len, int n)
+{
+	char path[512];
+	FILE *f;
+	int fd;
+
+	if (!gf_frames_dir)
+		return;
+
+	snprintf(path, sizeof(path), "%s/gf-image-%d.bin", gf_frames_dir, n);
+	fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+	if (fd < 0)
+		return;
+	f = fdopen(fd, "wb");
+	if (!f) {
+		close(fd);
+		return;
+	}
+	fwrite(pl, 1, len, f);
+	fclose(f);
+	printf("  saved %s\n", path);
+}
+
+/*
+ * Ask the application what the interrupt meant. This is the command a real
+ * daemon's event loop is built around. The command status is the per-sample
+ * result (0 = accepted); it goes back through *sample.
+ */
+static int gf_service_irq(int fd, uint32_t session, uint8_t *pl, uint32_t *out,
+			  int *sample)
+{
+	uint32_t mask, op;
+	int b, status;
+
+	/*
+	 * Deliberately *not* cleared. The handler in libgf_hal.so keeps one
+	 * buffer for the whole of an interrupt and re-invokes GF_CMD_IRQ
+	 * through it several times without ever zeroing it, so whatever the
+	 * application left behind is part of the protocol. Clearing it between
+	 * calls -- which this did -- throws that state away every time.
+	 */
+
+	/* Unaligned by design, so write it a byte at a time. */
+	{
+		uint32_t mode = 0x02000000, size = 512, arm = 1;
+
+		memcpy(pl + GF_IRQ_CTRL_MODE, &mode, sizeof(mode));
+		memcpy(pl + GF_IRQ_CTRL_SIZE, &size, sizeof(size));
+		memcpy(pl + GF_IRQ_CTRL_ARM, &arm, sizeof(arm));
+	}
+
+	status = invoke_pl(fd, session, GF_CMD_IRQ, GF_IRQ_PAYLOAD, pl, pl);
+	if (status < 0 || status == GF_ERR_TA_DEAD)
+		return -1;
+	if (status)
+		printf("  sample feedback: %u %s (payload +12: %u)\n",
+		       status, gf_strerror(status),
+		       *(uint32_t *)(pl + 12));
+	if (sample)
+		*sample = status;
+
+	memcpy(&mask, pl + GF_IRQ_RSP_MASK, sizeof(mask));
+	memcpy(&op, pl + GF_IRQ_RSP_OP, sizeof(op));
+
+	printf("  irq mask=0x%08x operation=%u", mask, op);
+	for (b = 0; b < 32; b++)
+		if ((mask & (1u << b)) && gf_irq_names[b])
+			printf(" %s", gf_irq_names[b]);
+	printf("\n");
+	mark("irq: mask=0x%08x operation=%u", mask, op);
+
+	if (out)
+		*out = mask;
+
+	return 0;
+}
+
+/*
+ * SET_ACTIVE_GROUP: the context ENUMERATE, ENROLL, REMOVE and AUTHENTICATE
+ * work in. The HAL gates enrolment on having sent it (g_set_active_group_done).
+ */
+static int set_active_group(int fd, uint32_t session, uint32_t group)
+{
+	uint8_t body[GF_SET_ACTIVE_GROUP_PAYLOAD];
+	int rc;
+
+	printf("--- SET_ACTIVE_GROUP %u ---\n", group);
+	memset(body, 0, sizeof(body));
+	*(uint32_t *)(body + GF_BODY) = group;
+	rc = invoke_pl(fd, session, GF_CMD_SET_ACTIVE_GROUP, sizeof(body), body,
+		       body);
+	if (rc)
+		printf("  SET_ACTIVE_GROUP -> %d %s\n", rc, gf_strerror(rc));
+	mark("set_active_group %u -> %d", group, rc);
+	return rc;
+}
+
+/*
+ * CANCEL ends an armed operation: a zeroed payload, 100 bytes on profile 2
+ * (what the stock HAL sends), 104 on profile 1 (libfprint goodixqsee).
+ */
+static int cancel_op(int fd, uint32_t session)
+{
+	uint8_t body[GF_CANCEL_PAYLOAD];
+	int rc;
+
+	printf("--- CANCEL ---\n");
+	memset(body, 0, sizeof(body));
+	rc = invoke_pl(fd, session, GF_CMD_CANCEL, sizeof(body), body, NULL);
+	printf("  CANCEL -> %d %s\n", rc, gf_strerror(rc));
+	mark("cancel -> %d", rc);
+	return rc;
+}
+
+/* PRE_ENROLL: the TA issues a 64-bit challenge at payload +GF_PRE_ENROLL_NONCE_OFF. */
+static int pre_enroll(int fd, uint32_t session, uint64_t *challenge)
+{
+	uint8_t pl[GF_PRE_ENROLL_PAYLOAD];
+	int rc;
+
+	printf("--- PRE_ENROLL ---\n");
+	mark("enroll: sending PRE_ENROLL");
+	memset(pl, 0, sizeof(pl));
+	rc = invoke_pl(fd, session, GF_CMD_PRE_ENROLL, sizeof(pl), NULL, pl);
+	memcpy(challenge, pl + GF_PRE_ENROLL_NONCE_OFF, sizeof(*challenge));
+	printf("  PRE_ENROLL -> %d %s, challenge = 0x%016llx\n", rc,
+	       gf_strerror(rc), (unsigned long long)*challenge);
+	mark("enroll: PRE_ENROLL %d challenge %s", rc, *challenge ? "set" : "zero");
+	return rc;
+}
+
+/*
+ * ENROLL for group 0, carrying a 69-byte hw_auth_token_t at
+ * GF_ENROLL_TOKEN_OFF with version 0 and the challenge only: user id,
+ * authenticator id/type, timestamp and HMAC all zero (option (a) of the
+ * plan). The dump flag at body+8 and the byte after it stay zero.
+ */
+static int enroll_cmd(int fd, uint32_t session, uint64_t challenge,
+		      int corrupt)
+{
+	uint8_t pl[GF_ENROLL_PAYLOAD];
+	int rc;
+
+	printf("--- ENROLL ---\n");
+	mark("enroll: sending ENROLL%s", corrupt ? " (corrupted challenge)" : "");
+	memset(pl, 0, sizeof(pl));
+	*(uint32_t *)(pl + GF_BODY) = 0;		/* group id */
+	pl[GF_BODY + 8] = 0;				/* dumping off */
+	pl[GF_BODY + 9] = 0;
+	pl[GF_ENROLL_TOKEN_OFF] = 0;			/* token version */
+	if (corrupt) {
+		challenge ^= 0xffffffffffffffffULL;
+		printf("  !! deliberately corrupting the challenge\n");
+	}
+	memcpy(pl + GF_ENROLL_TOKEN_OFF + 1, &challenge, sizeof(challenge));
+
+	rc = invoke_pl(fd, session, GF_CMD_ENROLL, sizeof(pl), pl, pl);
+	printf("  ENROLL -> %d %s\n", rc, gf_strerror(rc));
+	mark("enroll: ENROLL returned %d", rc);
+	return rc;
+}
+
+/*
+ * A known-answer test that needs no finger. Android answers a SAVE with no
+ * enrolment behind it 1047 GF_ERROR_FINGER_NOT_EXIST. If that comes back,
+ * the status word carries errors; if it comes back 0, nothing read from it
+ * means anything.
+ */
+static int save_probe(int fd, uint32_t session)
+{
+	uint8_t body[GF_SAVE_PAYLOAD];
+	int rc;
+
+	printf("--- SAVE with no enrolment (expect 1047) ---\n");
+	memset(body, 0, sizeof(body));
+	*(uint32_t *)(body + GF_BODY) = 0;		/* group */
+	*(uint32_t *)(body + GF_BODY + 4) = 0x11223344;	/* bogus fid */
+	rc = invoke_pl(fd, session, GF_CMD_SAVE, sizeof(body), body, body);
+	printf("  SAVE -> %d %s\n", rc, gf_strerror(rc));
+	mark("enroll: probe SAVE -> %d", rc);
+	return rc;
+}
+
+/*
+ * Enrolment, which is where the file service starts to matter: a template has
+ * to be written somewhere, and the application cannot write it itself.
+ *
+ * ENROLL is gated on echoing back the challenge PRE_ENROLL just issued --
+ * answering with anything else gets GF_ERROR_INVALID_CHALLENGE (1056). On the
+ * reference TA the gate is the challenge value, not a valid signature; whether
+ * goodixfp agrees is what step 6c finds out.
+ *
+ * Returns the ENROLL status (0 = armed), or -1.
+ */
+static int enroll(int fd, uint32_t session)
+{
+	uint64_t challenge = 0;
+	int rc;
+
+	rc = set_active_group(fd, session, 0);
+	if (rc)
+		return rc;
+
+	rc = pre_enroll(fd, session, &challenge);
+	if (rc)
+		return rc;
+	if (!challenge) {
+		printf("  ! no challenge issued; not sending ENROLL\n");
+		return -1;
+	}
+
+	rc = enroll_cmd(fd, session, challenge, getenv("GF_BAD_CHALLENGE") != NULL);
+
+	if (getenv("GF_PROBE_SAVE"))
+		save_probe(fd, session);
+
+	return rc;
+}
+
+/* Step 6a: SET_ACTIVE_GROUP, PRE_ENROLL only, then CANCEL. 0 = challenge issued. */
+static int step6a(int fd, uint32_t session)
+{
+	uint64_t challenge = 0;
+	int rc;
+
+	rc = set_active_group(fd, session, 0);
+	if (rc) {
+		printf("RESULT 6a: STOP (SET_ACTIVE_GROUP %d %s)\n", rc, gf_strerror(rc));
+		return 1;
+	}
+
+	rc = pre_enroll(fd, session, &challenge);
+	cancel_op(fd, session);
+
+	if (rc || !challenge) {
+		printf("RESULT 6a: STOP (PRE_ENROLL %d %s, challenge %s)\n", rc,
+		       gf_strerror(rc), challenge ? "non-zero" : "ZERO");
+		return 1;
+	}
+	printf("RESULT 6a: OK (challenge non-zero)\n");
+	return 0;
+}
+
+/*
+ * Step 6b: ENROLL with a corrupted challenge, no finger. Must be refused
+ * (1056 expected); that proves the status word is real. CANCEL either way.
+ */
+static int step6b(int fd, uint32_t session)
+{
+	uint64_t challenge = 0;
+	int rc;
+
+	rc = set_active_group(fd, session, 0);
+	if (rc) {
+		printf("RESULT 6b: STOP (SET_ACTIVE_GROUP %d %s)\n", rc, gf_strerror(rc));
+		return 1;
+	}
+
+	rc = pre_enroll(fd, session, &challenge);
+	if (rc || !challenge) {
+		cancel_op(fd, session);
+		printf("RESULT 6b: STOP (PRE_ENROLL %d, challenge %s)\n", rc,
+		       challenge ? "non-zero" : "ZERO");
+		return 1;
+	}
+
+	rc = enroll_cmd(fd, session, challenge, 1);
+	cancel_op(fd, session);
+
+	if (rc == 0) {
+		printf("RESULT 6b: STOP (corrupted challenge accepted: status "
+		       "word is meaningless)\n");
+		return 1;
+	}
+	if (rc < 0 || rc == GF_ERR_TA_DEAD) {
+		printf("RESULT 6b: STOP (ENROLL %d %s)\n", rc, gf_strerror(rc));
+		return 1;
+	}
+	printf("RESULT 6b: OK (ENROLL refused with %d %s%s)\n", rc, gf_strerror(rc),
+	       rc == GF_ERR_INVALID_CHALLENGE ? "" : "; expected 1056, check the log");
+	return 0;
+}
+
+/*
+ * Step 6c, the GO/NO-GO gate: ENROLL with a challenge-only token, no finger;
+ * then the profile-2 SAVE probe (bogus finger, expect 1047); CANCEL.
+ * 0 = GO, 1 = NO-GO, 2 = inconclusive (stop and analyse).
+ */
+static int step6c(int fd, uint32_t session)
+{
+	uint64_t challenge = 0;
+	int rc, save = -1;
+
+	rc = set_active_group(fd, session, 0);
+	if (rc) {
+		printf("GATE 6c: STOP (SET_ACTIVE_GROUP %d %s)\n", rc, gf_strerror(rc));
+		return 2;
+	}
+
+	rc = pre_enroll(fd, session, &challenge);
+	if (rc || !challenge) {
+		cancel_op(fd, session);
+		printf("GATE 6c: STOP (PRE_ENROLL %d, challenge %s)\n", rc,
+		       challenge ? "non-zero" : "ZERO");
+		return 2;
+	}
+
+	rc = enroll_cmd(fd, session, challenge, 0);
+	if (rc == 0)
+		save = save_probe(fd, session);
+	cancel_op(fd, session);
+
+	if (rc == GF_ERR_UNTRUSTED_ENROLL) {
+		printf("GATE 6c: NO-GO (ENROLL 1057 GF_ERROR_UNTRUSTED_ENROLL)\n");
+		return 1;
+	}
+	if (rc) {
+		printf("GATE 6c: NO-GO (ENROLL %d %s)\n", rc, gf_strerror(rc));
+		return 1;
+	}
+	if (save != GF_ERR_FINGER_NOT_EXIST) {
+		printf("GATE 6c: INCONCLUSIVE (ENROLL 0, but probe SAVE %d %s, "
+		       "expected 1047)\n", save, gf_strerror(save));
+		return 2;
+	}
+	printf("GATE 6c: GO (ENROLL 0 GF_SUCCESS, probe SAVE 1047)\n");
+	return 0;
+}
+
+/*
+ * Enrolment stops once it has its samples; the template only reaches the secure
+ * file system when the host asks for it. Hand back the ids the enrolment
+ * reported -- committing finger 0 fails with GF_ERROR_FINGER_NOT_EXIST.
+ * Returns the SAVE status.
+ */
+static int commit_enrol(int fd, uint32_t session, uint32_t group, uint32_t finger)
+{
+	uint8_t body[GF_GET_AUTH_ID_PAYLOAD > GF_SAVE_PAYLOAD ?
+		     GF_GET_AUTH_ID_PAYLOAD : GF_SAVE_PAYLOAD];
+	int rc, rc2;
+
+	printf("--- enrolment complete: SAVE "
+	       "(group=%u finger=0x%08x) ---\n", group, finger);
+	mark("enrol: committing group=%u finger=0x%08x", group, finger);
+
+	/*
+	 * No POST_ENROLL here -- it ends the enrolment session, leaving SAVE
+	 * nothing to persist. It belongs to the removal flow instead.
+	 */
+	memset(body, 0, sizeof(body));
+	*(uint32_t *)(body + GF_BODY) = group;
+	*(uint32_t *)(body + GF_BODY + 4) = finger;
+	rc = invoke_pl(fd, session, GF_CMD_SAVE, GF_SAVE_PAYLOAD, body, NULL);
+	printf("  SAVE -> %d %s\n", rc, gf_strerror(rc));
+	mark("enrol: SAVE -> %d", rc);
+
+	set_active_group(fd, session, group);
+
+	memset(body, 0, sizeof(body));
+	rc2 = invoke_pl(fd, session, GF_CMD_GET_AUTH_ID, GF_GET_AUTH_ID_PAYLOAD,
+			body, NULL);
+	printf("  GET_AUTH_ID -> %d %s\n", rc2, gf_strerror(rc2));
+
+	return rc;
+}
+
+/*
+ * Arm a match after selecting the group. Stage 7: AUTHENTICATE (1010) is not
+ * on the stage-6 allow-list, so this is refused by the guard until it is.
+ */
+static int authenticate(int fd, uint32_t session)
+{
+	uint8_t body[GF_AUTHENTICATE_PAYLOAD];
+
+	if (set_active_group(fd, session, 0))
+		return -1;
+
+	printf("--- arming AUTHENTICATE ---\n");
+
+	memset(body, 0, sizeof(body));
+	*(uint32_t *)(body + GF_BODY) = 0;		/* group */
+	if (invoke_pl(fd, session, GF_CMD_AUTHENTICATE, sizeof(body), body,
+		      NULL)) {
+		printf("  AUTHENTICATE: invoke failed\n");
+		return -1;
+	}
+	return 0;
+}
+
+/*
+ * Close out a successful match. Not a query: the verdict is already known.
+ * The IRQ mask and operation (read at GF_IRQ_RSP_MASK/OP) go in byte-swapped
+ * at body+4/+8, the matched group and finger at body+12/+16 (profile 2:
+ * 100/104/108/112; profile 1: 104/108/112/116).
+ */
+static void auth_finish(int fd, uint32_t session, const uint8_t *context)
+{
+	uint8_t body[GF_AUTH_FINISH_PAYLOAD] = {};
+	uint32_t v;
+
+	memcpy(&v, context + GF_IRQ_RSP_MASK, 4);
+	v = __builtin_bswap32(v);
+	memcpy(body + GF_BODY + 4, &v, 4);
+	memcpy(&v, context + GF_IRQ_RSP_OP, 4);
+	v = __builtin_bswap32(v);
+	memcpy(body + GF_BODY + 8, &v, 4);
+	memcpy(body + GF_BODY + 12, context + GF_ENROL_GROUP_OFF, 4);
+	memcpy(body + GF_BODY + 16, context + GF_ENROL_FINGER_OFF, 4);
+	if (invoke_pl(fd, session, GF_CMD_AUTHENTICATE_FINISH, sizeof(body),
+		      body, body))
+		printf("  AUTHENTICATE_FINISH: invoke failed\n");
+}
+
+/*
+ * Unenrol a finger: REMOVE, 188 bytes, group at body, finger at body+4 --
+ * the same slots SAVE uses. The group context is set first. The vendor sends
+ * POST_ENROLL before REMOVE; the reference client omits it and removal
+ * succeeds, and it is not on the stage-6 allow-list.
+ */
+static int remove_finger(int fd, uint32_t session, uint32_t fid)
+{
+	uint8_t body[GF_REMOVE_PAYLOAD];
+	int rc;
+
+	if (!fid) {
+		/* Finger 0 may mean "every finger of the group": not here. */
+		printf("RESULT remove: refused, give a non-zero finger id\n");
+		return 2;
+	}
+
+	rc = set_active_group(fd, session, 0);
+	if (rc) {
+		printf("RESULT remove: STOP (SET_ACTIVE_GROUP %d %s)\n", rc,
+		       gf_strerror(rc));
+		return 1;
+	}
+
+	memset(body, 0, sizeof(body));
+	*(uint32_t *)(body + GF_BODY) = 0;		/* group */
+	*(uint32_t *)(body + GF_BODY + 4) = fid;
+
+	printf("--- REMOVE finger 0x%08x ---\n", fid);
+	mark("remove: finger 0x%08x", fid);
+	rc = invoke_pl(fd, session, GF_CMD_REMOVE, sizeof(body), body, body);
+	mark("remove: -> %d", rc);
+	if (rc) {
+		printf("RESULT remove: FAILED (%d %s)\n", rc, gf_strerror(rc));
+		return 1;
+	}
+	printf("RESULT remove: OK (finger 0x%08x)\n", fid);
+	return 0;
+}
+
+/*
+ * Ask the application what it believes is enrolled, rather than inferring it
+ * from what is on disk. The response carries the same list shape the other
+ * commands return: a count, then one entry per finger.
+ */
+static int enumerate(int fd, uint32_t session)
+{
+	uint8_t body[GF_ENUMERATE_PAYLOAD];
+	uint32_t i, declared, n = 0;
+
+	/*
+	 * Establish the group first. On its own ENUMERATE answers
+	 * 1088 GF_ERROR_NO_GROUP_ID -- the same shape as AUTHENTICATE needing
+	 * the template list: these commands want the context SET_ACTIVE_GROUP
+	 * sets up, not just a group number in their own payload.
+	 */
+	set_active_group(fd, session, 0);
+
+	printf("--- ENUMERATE ---\n");
+	memset(body, 0, sizeof(body));
+	if (invoke_pl(fd, session, GF_CMD_ENUMERATE, sizeof(body), body,
+		      body)) {
+		printf("  ENUMERATE: invoke failed\n");
+		printf("RESULT enumerate: FAILED\n");
+		return 1;
+	}
+
+	/*
+	 * The response includes a count at the body, but Qualcomm's HAL does not
+	 * trust it when constructing its public result: it scans the returned
+	 * slots and counts non-zero finger ids. Do the same, and report a
+	 * disagreement rather than silently hiding either representation.
+	 */
+	declared = *(uint32_t *)(body + GF_ENUM_COUNT_OFF);
+	for (i = 0; i < GF_ENUMERATE_MAX; i++)
+		if (*(uint32_t *)(body + GF_ENUM_FINGER_OFF + 4 * i))
+			n++;
+
+	printf("  enrolled: %u\n", n);
+	if (declared != n)
+		printf("  warning: payload count is %u, occupied-slot count is %u\n",
+		       declared, n);
+	printf("RESULT enumerate: count=%u", n);
+	for (i = 0; i < GF_ENUMERATE_MAX; i++) {
+		uint32_t fid = *(uint32_t *)(body + GF_ENUM_FINGER_OFF + 4 * i);
+
+		if (fid)
+			printf(" group%u:0x%08x",
+			       *(uint32_t *)(body + GF_ENUM_GROUP_OFF + 4 * i), fid);
+	}
+	printf("\n");
+	return 0;
+}
+
+/* Operator prompts: one line each, prefixed so a script can filter them. */
+#define PROMPT(...) do { printf(">>> " __VA_ARGS__); printf("\n"); \
+			 fflush(stdout); } while (0)
+
+/*
+ * Enrol (or match), then actually service interrupts for a while. ENROLL only
+ * arms the operation; the capture itself is interrupt driven, so nothing is
+ * written to the template store until a finger has been on the sensor.
+ *
+ * With stop_on_commit (step 6d, --enroll-loop) the run ends as soon as the
+ * template has been saved, and the return value says how it went:
+ * 0 = saved, 1 = ENROLL refused or SAVE failed, 3 = window ran out.
+ */
+static int capture(int fd, uint32_t session, int gf, int seconds,
+		   int stop_on_commit)
+{
+	uint8_t *pl;
+	time_t deadline;
+	int nl, i = 0, drain, frames = 0, enough = 0, rc;
+	uint32_t group = 0, finger = 0, remain = 0, last_remain = 0;
+	int committed = 0, save_rc = -1, accepted = 0, rejected = 0;
+
+	pl = calloc(1, GF_IRQ_PAYLOAD);
+	if (!pl) {
+		fprintf(stderr, "cannot allocate the IRQ payload\n");
+		return -1;
+	}
+
+	nl = gf_netlink_open();
+	if (nl < 0) {
+		free(pl);
+		return -1;
+	}
+
+	if (gf >= 0 && ioctl(gf, GF_IOC_ENABLE_IRQ))
+		fprintf(stderr, "ENABLE_IRQ: %s\n", strerror(errno));
+
+	rc = do_auth ? authenticate(fd, session) : enroll(fd, session);
+	if (rc) {
+		if (!do_auth)
+			PROMPT("ENROLL refused (%d %s): nothing to do, do not touch",
+			       rc, gf_strerror(rc));
+		close(nl);
+		free(pl);
+		return 1;
+	}
+
+	printf("--- waiting for a finger (%d s) ---\n", seconds);
+	fflush(stdout);
+	mark("capture: waiting for a finger");
+	PROMPT("touch the sensor (window %d s)", seconds);
+
+	/*
+	 * Bounded by elapsed time, not by iterations. Counting iterations ends
+	 * the window early exactly when it is working -- a burst of interrupts
+	 * spends the whole budget in a couple of seconds.
+	 */
+	deadline = time(NULL) + seconds;
+	while (time(NULL) < deadline) {
+		int ret = gf_netlink_wait(nl, 1000);
+
+		if (ret < 0)
+			break;
+		if (!ret)
+			continue;
+
+		printf("--- interrupt %d ---\n", ++i);
+
+		/*
+		 * Drain it. The milan handler (vtable slot 112, the static at
+		 * 0x43ac8 in libgf_hal.so) does not service an interrupt with
+		 * one command: it issues GF_CMD_IRQ, looks at the mask, acts,
+		 * and issues it again from several points in the same pass.
+		 * Sending exactly one per netlink event -- which this did --
+		 * asks the application what happened and then never gives it
+		 * the chance to do the next step, which is the most likely
+		 * reason a capture reports finger-down and then stalls.
+		 */
+		for (drain = 0; drain < GF_IRQ_MAX_DRAIN; drain++) {
+			uint32_t mask = 0;
+			int sample = 0;
+
+			if (gf_service_irq(fd, session, pl, &mask, &sample)) {
+				PROMPT("STOP: the TA stopped answering (see log)");
+				drain = -1;
+				break;
+			}
+
+			if (!mask)
+				break;
+
+			if (mask & GF_IRQ_FINGER_DOWN)
+				PROMPT("finger down: hold still");
+			if (mask & GF_IRQ_RESET)
+				PROMPT("sensor reported RESET (see log)");
+
+			if (mask & (GF_IRQ_IMAGE | GF_IRQ_FRAME_DONE)) {
+				printf("  *** a frame arrived ***\n");
+				mark("irq: frame arrived, mask=0x%08x", mask);
+				pl_summary(pl, GF_IRQ_PAYLOAD);
+				if (++frames <= GF_WANT_FRAMES)
+					pl_save(pl, GF_IRQ_PAYLOAD, frames);
+
+				if (do_auth) {
+					/*
+					 * The verdict is here, in the interrupt
+					 * payload: +0x0c is zero on a match and
+					 * 1064 GF_ERROR_MATCH_FAIL_AND_RETRY
+					 * otherwise. Established by diffing a
+					 * matching payload against one from a
+					 * finger that was never enrolled -- it
+					 * is the only field that differs.
+					 */
+					uint32_t v = *(uint32_t *)(pl + 0x0c);
+
+					printf("  match: %s (0x%08x)\n",
+					       v ? gf_strerror(v)
+						 : "*** RECOGNISED ***", v);
+					mark("auth: verdict %u", v);
+					if (!v)
+						auth_finish(fd, session, pl);
+
+					/*
+					 * AUTHENTICATE is a one-shot arm, like
+					 * ENROLL: once it has produced a verdict
+					 * the operation is over and further
+					 * presses raise no frames at all. Android
+					 * sends a fresh 1010 for every unlock
+					 * attempt rather than one per session, so
+					 * re-arm for the next finger.
+					 */
+					authenticate(fd, session);
+					continue;
+				}
+
+				group  = *(uint32_t *)(pl + GF_ENROL_GROUP_OFF);
+				finger = *(uint32_t *)(pl + GF_ENROL_FINGER_OFF);
+				remain = *(uint32_t *)(pl + GF_ENROL_REMAIN_OFF);
+				printf("  enrol: group=%u finger=0x%08x remaining=%u\n",
+				       group, finger, remain);
+
+				if (sample) {
+					rejected++;
+					PROMPT("sample rejected: %d %s (does not count); "
+					       "remaining=%u", sample,
+					       gf_strerror(sample), remain);
+				} else if (!accepted || remain != last_remain) {
+					accepted++;
+					PROMPT("sample accepted (%d so far): remaining=%u",
+					       accepted, remain);
+				}
+				last_remain = remain;
+
+				if (!remain && finger && !committed) {
+					committed = 1;
+					save_rc = commit_enrol(fd, session, group,
+							       finger);
+					if (!save_rc)
+						PROMPT("done: template saved, lift the "
+						       "finger");
+					else
+						PROMPT("SAVE failed: %d %s", save_rc,
+						       gf_strerror(save_rc));
+					if (stop_on_commit)
+						enough = 1;
+					break;
+				}
+
+				/*
+				 * A raw-frame probe stops as soon as it has a few
+				 * frames to compare, but an enrolment needs the
+				 * whole window: base generation is multi-step and
+				 * only persists (the SFS write we are here for)
+				 * after many finger-down/up cycles. So do not stop
+				 * early -- run out the timed window and keep
+				 * servicing every interrupt.
+				 */
+			}
+
+			if ((mask & GF_IRQ_FINGER_UP) && !committed && !do_auth)
+				PROMPT("lift: now touch again, shifting the finger "
+				       "slightly (remaining=%u)", remain);
+		}
+
+		if (drain < 0)
+			break;
+		if (enough) {
+			printf("--- template committed, stopping ---\n");
+			break;
+		}
+		if (drain == GF_IRQ_MAX_DRAIN)
+			printf("  (still reporting after %d commands)\n", drain);
+	}
+
+	printf("--- %d interrupts serviced, %d frames, %d accepted, %d rejected ---\n",
+	       i, frames, accepted, rejected);
+
+	mark("capture: finished");
+	close(nl);
+	free(pl);
+
+	if (do_auth)
+		return 0;
+
+	if (committed && !save_rc) {
+		printf("RESULT enroll: OK group=%u finger=0x%08x\n", group, finger);
+		return 0;
+	}
+	if (committed) {
+		printf("RESULT enroll: SAVE FAILED %d %s (group=%u finger=0x%08x)\n",
+		       save_rc, gf_strerror(save_rc), group, finger);
+		return 1;
+	}
+	if (!committed && remain == 0 && finger == 0 && frames)
+		printf("  (remaining reached 0 with finger id 0: not saved)\n");
+	printf("RESULT enroll: NOT COMPLETE (window over, remaining=%u)\n", remain);
+	/* Leave nothing armed behind us. */
+	cancel_op(fd, session);
+	return 3;
+}
+
+/*
+ * Ask the kernel to load an application by name.
+ *
+ * The image itself is not passed: the driver fetches <name>.mdt and its .bNN
+ * segments through request_firmware() and assembles them itself, so the files
+ * have to be somewhere the kernel's firmware search path looks, normally
+ * /lib/firmware. This process only supplies the name.
+ */
+static int load_app(const char *name)
+{
+	struct {
+		struct tee_ioctl_open_session_arg arg;
+		struct tee_ioctl_param params[1];
+	} sess = {};
+	struct tee_ioctl_buf_data bd;
+	struct shm nm;
+	int fd;
+
+	/* Never load (or open) keymaster64, gatekeeper or any other app. */
+	if (strcmp(name, GF_TA_NAME)) {
+		fprintf(stderr, "REFUSED: this build only loads '%s', not '%s'\n",
+			GF_TA_NAME, name);
+		return -1;
+	}
+
+	fd = open(SUPP_DEV, O_RDWR);
+	if (fd < 0) {
+		fprintf(stderr, "open %s: %s\n", SUPP_DEV, strerror(errno));
+		return -1;
+	}
+
+	if (strlen(name) >= 64) {
+		fprintf(stderr, "name '%s' is too long\n", name);
+		return -1;
+	}
+
+	if (shm_alloc(fd, 64, &nm))
+		return -1;
+
+	strcpy(nm.va, name);
+
+	sess.arg.num_params = 1;
+	sess.params[0].attr = TEE_IOCTL_PARAM_ATTR_TYPE_MEMREF_INPUT;
+	sess.params[0].b = strlen(name) + 1;
+	sess.params[0].c = nm.id;
+
+	bd.buf_ptr = (uintptr_t)&sess;
+	bd.buf_len = sizeof(sess);
+
+	if (ioctl(fd, TEE_IOC_OPEN_SESSION, &bd)) {
+		fprintf(stderr, "load '%s': %s\n", name, strerror(errno));
+		fprintf(stderr,
+			"is %s.mdt (with its .bNN segments) in /lib/firmware?\n",
+			name);
+		return -1;
+	}
+
+	printf("loaded '%s', session=%u -- hold this fd open\n", name,
+	       sess.arg.session);
+
+	/* The session keeps the load alive for inspection; wait for a key. */
+	printf("press enter to release\n");
+	getchar();
+
+	return 0;
+}
+
+/* Hold the sensor powered for N seconds so another process can drive it. */
+static int hold_power(unsigned int secs)
+{
+	int fd = sensor_power_up();
+
+	if (fd < 0)
+		return -1;
+
+	printf("holding power for %us\n", secs);
+	fflush(stdout);
+	sleep(secs);
+	close(fd);
+
+	return 0;
+}
+
+#define TMPFS_MAGIC_Q706F	0x01021994
+
+static void usage(void)
+{
+	fprintf(stderr,
+		"usage (q706f, profile %d, TA %s):\n"
+		"  gfharness [--outdir DIR] --supp 0 serve\n"
+		"  gfharness --load %s\n"
+		"  gfharness [opts] --bringup | --enumerate | --remove <fid>\n"
+		"  gfharness [opts] --step6a | --step6b | --step6c\n"
+		"  gfharness [opts] --enroll-loop [secs]   (step 6d, default 300 s)\n"
+		"  opts: --outdir DIR (markers; default %s, or $GF_OUTDIR)\n"
+		"        --save-frames DIR (raw IRQ frames, tmpfs only; default off)\n",
+		GF_PROFILE, GF_TA_NAME, GF_TA_NAME, gf_outdir);
+}
+
+int main(int argc, char **argv)
+{
+	const char *app = GF_TA_NAME;
+	int do_invoke = 0, do_bringup = 0, do_enroll = 0, do_capture = 0;
+	int do_step = 0, do_enroll_loop = 0;
+	int capture_secs = 30;
+	int fd, session, result = 0;
+
+	/*
+	 * Line-buffer the output. These runs are driven from scripts that
+	 * redirect to a file and then wait for a particular line -- with the
+	 * default block buffering that line sits in stdio until the process
+	 * exits, so the waiter times out and the next step races the one it
+	 * was supposed to be sequenced after.
+	 */
+	setvbuf(stdout, NULL, _IOLBF, 0);
+
+	if (getenv("GF_OUTDIR") && *getenv("GF_OUTDIR"))
+		gf_outdir = getenv("GF_OUTDIR");
+
+	while (argc > 1 && argv[1][0] == '-' && strcmp(argv[1], "--supp") &&
+	       strcmp(argv[1], "--load") && strcmp(argv[1], "--power")) {
+		if (!strcmp(argv[1], "--invoke"))
+			do_invoke = 1;
+		else if (!strcmp(argv[1], "--bringup"))
+			do_bringup = 1;
+		else if (!strcmp(argv[1], "--enroll"))
+			do_enroll = 1;
+		else if (!strcmp(argv[1], "--auth"))
+			do_auth = 1;
+		else if (!strcmp(argv[1], "--enumerate"))
+			do_enumerate = 1;
+		else if (!strcmp(argv[1], "--step6a"))
+			do_step = 'a';
+		else if (!strcmp(argv[1], "--step6b"))
+			do_step = 'b';
+		else if (!strcmp(argv[1], "--step6c"))
+			do_step = 'c';
+		else if (!strcmp(argv[1], "--outdir") && argc > 2) {
+			gf_outdir = argv[2];
+			argv++;
+			argc--;
+		}
+		else if (!strcmp(argv[1], "--save-frames") && argc > 2) {
+			gf_frames_dir = argv[2];
+			argv++;
+			argc--;
+		}
+		else if (!strcmp(argv[1], "--remove")) {
+			do_remove = 1;
+			if (argc > 2) {
+				remove_fid = strtoul(argv[2], NULL, 0);
+				argv++;
+				argc--;
+			}
+		}
+		else if (!strcmp(argv[1], "--capture") ||
+			 !strcmp(argv[1], "--enroll-loop")) {
+			do_capture = 1;
+			if (!strcmp(argv[1], "--enroll-loop")) {
+				do_enroll_loop = 1;
+				capture_secs = 300;
+			}
+			if (argc > 2 && argv[2][0] >= '0' && argv[2][0] <= '9') {
+				capture_secs = atoi(argv[2]);
+				argv++;
+				argc--;
+			}
+		}
+		else if (!strcmp(argv[1], "--help") || !strcmp(argv[1], "-h")) {
+			usage();
+			return 0;
+		}
+		else {
+			fprintf(stderr, "unknown option %s\n", argv[1]);
+			usage();
+			return 64;
+		}
+		argv++;
+		argc--;
+	}
+
+	if (do_enroll_loop && do_auth) {
+		fprintf(stderr, "--enroll-loop and --auth do not mix\n");
+		return 64;
+	}
+
+	/* Raw frames may hold fingerprint images: tmpfs or nothing. */
+	if (gf_frames_dir) {
+		struct statfs sf;
+
+		if (statfs(gf_frames_dir, &sf) ||
+		    (unsigned long)sf.f_type != TMPFS_MAGIC_Q706F) {
+			fprintf(stderr, "REFUSED: --save-frames %s is not an "
+				"existing tmpfs directory\n", gf_frames_dir);
+			return 64;
+		}
+		printf("raw frames -> %s (tmpfs; delete after the run)\n",
+		       gf_frames_dir);
+	}
+
+	if (argc > 2 && !strcmp(argv[1], "--power"))
+		return hold_power(strtoul(argv[2], NULL, 0)) ? 1 : 0;
+
+	if (getenv("GF_LOGDUMP")) {
+		gf_logdump_level = strtoul(getenv("GF_LOGDUMP"), NULL, 0);
+		printf("logdump level %u\n", gf_logdump_level);
+	}
+
+	if (argc > 2 && !strcmp(argv[1], "--supp")) {
+		if (argc > 3)
+			supp_ok_match = argv[3];
+		return run_supplicant(strtoul(argv[2], NULL, 0)) ? 1 : 0;
+	}
+
+	if (argc > 2 && !strcmp(argv[1], "--load"))
+		return load_app(argv[2]) ? 1 : 0;
+
+	if (argc > 1)
+		app = argv[1];
+
+	fd = open_client();
+	if (fd < 0)
+		return 3;
+
+	if (show_version(fd))
+		return 3;
+
+	session = open_session(fd, app);
+	if (session < 0)
+		return 3;
+
+	/*
+	 * Not by default. Sending a command to this application has reset the
+	 * machine twice: once with a null payload address, and once with a
+	 * valid one, so the request layout is not yet right. Pass --invoke
+	 * when you are willing to spend a reboot on finding out.
+	 */
+	if (do_bringup || do_enroll || do_capture || do_remove ||
+	    do_enumerate || do_step) {
+		int gf = sensor_power_up();
+		int rc;
+
+		/*
+		 * Enrolment only means anything after the sensor has been
+		 * brought up, so it always follows the same sequence rather
+		 * than being a mode of its own.
+		 */
+		rc = bringup(fd, session);
+		if (rc) {
+			printf("RESULT bringup: FAILED (%d %s)\n", rc,
+			       rc > 0 ? gf_strerror(rc) : "ioctl");
+			result = 1;
+		} else if (do_step == 'a')
+			result = step6a(fd, session);
+		else if (do_step == 'b')
+			result = step6b(fd, session);
+		else if (do_step == 'c')
+			result = step6c(fd, session);
+		else if (do_capture)
+			result = capture(fd, session, gf, capture_secs,
+					 do_enroll_loop);
+		else if (do_enumerate)
+			result = enumerate(fd, session);
+		else if (do_remove)
+			result = remove_finger(fd, session, remove_fid);
+		else if (do_enroll)
+			result = enroll(fd, session) ? 1 : 0;
+		else
+			printf("RESULT bringup: OK\n");
+
+		if (gf >= 0)
+			close(gf);
+	}
+	else if (do_invoke)
+		invoke(fd, session, GF_CMD_GET_DEV_INFO, GF_DEVINFO_PAYLOAD);
+	else
+		printf("session opened; skipping invoke (pass --invoke)\n");
+
+	return result < 0 ? 3 : result;
+}

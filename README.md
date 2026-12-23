@@ -9,7 +9,7 @@ Discussion, questions and test reports: [XDA thread](https://xdaforums.com/t/rom
 
 - **Stage: bring-up.** It runs as the author's daily test system on **one** tablet
   (8 GB / 256 GB, ROW), but it is not a finished product. Treat it as a developer preview.
-- **Kernel:** the author's tablet runs mainline **Linux 7.4-rc6** with the series in
+- **Kernel:** the author's tablet runs mainline **Linux 7.4** with the series in
   [`scripts/desktop/patches-7.4/`](scripts/desktop/patches-7.4/README)
   (`build-kernel-7.4.sh`). The previous base, upstream **Linux 7.3.4** (kernel.org tarball,
   sha256 pinned) with [`scripts/desktop/patches/`](scripts/desktop/patches/README), is still
@@ -40,6 +40,24 @@ it is no longer maintained.
 | GNOME desktop (dash-to-panel layout) | System Monitor: 8 cores, 8 GB RAM, zram swap |
 | ![About](docs/screenshots/03-about.png) | ![On-screen keyboard](docs/screenshots/04-on-screen-keyboard.png) |
 | Settings → About | On-screen keyboard (GJS OSK) |
+
+## Linux 7.4 (2026-12-23)
+
+From one tablet. The build now defaults to the final **Linux 7.4** release (tag tarball, sha256 pinned in
+`build-kernel-7.4.sh`; `VER=7.4-rc6` still builds the previous base).
+
+- **`0140` is upstream:** v7.4 makes the ADSP fastrpc remote heap `no-map` in `sm8250.dtsi` (Qualcomm fix,
+  merged in 7.4-rc7), which is what `0140` did for this tablet. The patch is kept as `0140-...patch.upstream`
+  and is no longer applied.
+- **`0002` refreshed:** two `drivers/misc/fastrpc.c` hunks no longer applied because v7.4 added a `handle`
+  field next to the lines they touch; only the context changed. All other patches apply unchanged.
+- **First boot on 7.4:** boots unattended from `boot_a`, no failed units; sound card, Wi-Fi, Bluetooth,
+  pen module (`ctn730`), battery gauge (4.25 V limit) and the 670 MHz GPU clock are present, and the kernel
+  logs no errors that 7.4-rc6 did not. **Not tested yet on 7.4:** touchscreen and pen input, pogo keyboard,
+  speakers, cameras, sleep current.
+- **Fingerprint (stage 6, experimental, not part of the normal build):** `patches-fp/gfharness-p2/`,
+  `fp-stage6.sh` and an enrolment service prototype with unit tests in `patches-fp/fp-service/`. None of it
+  is installed by the image and the service has not been tested on the tablet.
 
 ## Charging and touchpad follow-up (2026-12-10, later)
 

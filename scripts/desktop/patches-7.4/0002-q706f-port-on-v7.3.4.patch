@@ -8986,8 +8986,8 @@ index cdc2627bdaf2e976efb688496a636c6442bb1ee2..3627441e11b703035018ed303bb01a7c
 -	int client_id;
 +	int tgid;
  	u32 sc;
+ 	u32 handle;
  	u64 *fdlist;
- 	u32 *crc;
 @@ -346,7 +346,7 @@ struct fastrpc_user {
  	struct fastrpc_session_ctx *sctx;
  	struct fastrpc_buf *init_mem;
@@ -8998,7 +8998,7 @@ index cdc2627bdaf2e976efb688496a636c6442bb1ee2..3627441e11b703035018ed303bb01a7c
  	bool is_secure_dev;
  	/* Flags poll mode state */
 @@ -733,7 +733,7 @@ static struct fastrpc_invoke_ctx *fastrpc_context_alloc(
- 	ctx->sc = sc;
+ 	ctx->handle = handle;
  	ctx->retval = -1;
  	ctx->pid = current->pid;
 -	ctx->client_id = user->client_id;

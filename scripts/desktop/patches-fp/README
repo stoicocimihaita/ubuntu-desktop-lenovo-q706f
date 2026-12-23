@@ -108,3 +108,13 @@ Userspace (NOT built here; needs a separate approval)
   udev rule for qsee-app-loader@<firmware_name>.service.
 - fprintd / libpam-fprintd 1.94.5 from the Ubuntu archive (--no-install-recommends);
   ABI check needed against the archive libfprint-2-2 1.95.1+tod1.
+
+Stage 6 tools (userspace, not kernel)
+-------------------------------------
+gfharness-p2/   our tracked copy of wrobelda's harness/gfharness.c (GPL-2.0-only,
+                goodix-fp-spi-linux 4663eb9) + the profile-2 patch + the stage-6 fixes
+                listed in its header (allow-list guard, profile-2 offsets, sub-commands).
+                Build natively on the tablet: make TEE_INC=<dir with linux/tee.h>;
+                install as /usr/local/sbin/gfharness-s6.
+fp-stage6.sh    one stage-6 sub-step per run (6a..6g, enumerate, remove <fid>); see
+                docs/amprenta-etapa6/PLAN-ETAPA6.md.

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build the q706f kernel on Linux 7.4-rcN (default rc6; VER=7.4-rc5 for the previous one): torvalds tag tarball + scripts/desktop/patches-7.4/*.patch.
+# Build the q706f kernel on Linux 7.4 (default final 7.4; VER=7.4-rc6 for the previous one): torvalds tag tarball + scripts/desktop/patches-7.4/*.patch.
 # Usage: scripts/desktop/build-kernel-7.4.sh
 # Separate from the 7.3.4 flow (build-kernel.sh): own source tree, patch dir and output dir,
 # so both can be built side by side.
@@ -13,7 +13,7 @@
 # Writes nothing to the tablet.
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-VER="${VER:-7.4-rc6}"
+VER="${VER:-7.4}"
 TARBALL="linux-$VER.tar.gz"
 # git.kernel.org generates tag tarballs on demand; these are the sha256 of the copies fetched
 # (no signed checksum list exists for -rc tarballs). rc4 (2026-11-24) was also checked file by
@@ -23,6 +23,7 @@ case "$VER" in
   7.4-rc4) TARBALL_SHA256=9f13091e6dd2d3576ad86e0c42ffa76b9993805a3f3a00f06981b242ea48aef9 ;;
   7.4-rc5) TARBALL_SHA256=f0571c1b8c3d456aba382c78b3e797ff586532074f06a4650bf4a5347c490899 ;;
   7.4-rc6) TARBALL_SHA256=82992140f2ad30987797e29b35a68e84dcbd6a51d4e66815ebb26952429eb825 ;;
+  7.4)     TARBALL_SHA256=4e74abad1357a91c265a5ee549d31bb04f79cd80da05d01ab74a490b8e848470 ;;
   *) echo "unknown VER $VER: add its tarball sha256" >&2; exit 1 ;;
 esac
 VTAG="${VER//-/}"

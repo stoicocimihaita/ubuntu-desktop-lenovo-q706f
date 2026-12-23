@@ -9,18 +9,38 @@
 #   ramboot  reboot the tablet to the bootloader and `fastboot boot` the image
 #   check    run the standard checks over ssh
 # Env: TABLET=q706f-ubuntu (ssh host; q706f-wifi when not on USB), SERIAL=<fastboot serial>
+#      KSERIES=7.4 (default: build-kernel-7.4.sh, VER=7.4 or 7.4-rcN passes through) or 7.3 (old 7.3.4 series)
+# Exit status is non-zero on any failure (patch, build, image): do not pipe it into tail/head
+# without `set -o pipefail`, or a failed patch looks like success.
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 TABLET="${TABLET:-q706f-ubuntu}"
 SERIAL="${SERIAL:-}"   # filled in by the ramboot stage when empty
 IMG="$ROOT/out/desktop/ubuntu-boot.img"
 LOG="$ROOT/out/desktop/kernel-cycle.log"
+KSERIES="${KSERIES:-7.4}"
+if [ "$KSERIES" = 7.4 ]; then
+  VTAG="$(v="${VER:-7.4}"; echo "${v//-/}")"
+  MODDIR="$ROOT/out/desktop/kernel-7.4/modules/lib/modules"; SRC="$ROOT/sources/linux-desktop-$VTAG"
+else
+  MODDIR="$ROOT/out/desktop/kernel/modules/lib/modules"; SRC="$ROOT/sources/linux-desktop"
+fi
 STAGES=("$@"); [ ${#STAGES[@]} -eq 0 ] && STAGES=(build push ramboot check)
 say() { printf '== %s\n' "$*"; }
 fb() { timeout "${T:-20}" fastboot ${SERIAL:+-s "$SERIAL"} "$@"; }
 
 do_build() {
-  say "build kernel (log: $LOG)"
+  say "build kernel $KSERIES (log: $LOG)"
+  if [ "$KSERIES" = 7.4 ]; then
+    # build-kernel-7.4.sh also builds the out-of-tree modules.
+    "$ROOT/scripts/desktop/build-kernel-7.4.sh" > "$LOG" 2>&1 || { tail -20 "$LOG"; exit 1; }
+    grep -qiE "patch FAILED" "$LOG" && { grep -i "FAILED" "$LOG" | head; exit 1; }
+    EXTRA_CMDLINE="q706f.rootimg=ubuntu-desktop.img" OUT_NAME=ubuntu-boot.img \
+      "$ROOT/scripts/desktop/make-testboot-7.4.sh" >> "$LOG" 2>&1
+    say "kernel $(ls "$MODDIR" | head -1)"
+    say "image  $(sha256sum "$IMG" | cut -c1-16)  $(stat -c %s "$IMG") bytes"
+    return
+  fi
   "$ROOT/scripts/desktop/build-kernel.sh" > "$LOG" 2>&1 || { tail -20 "$LOG"; exit 1; }
   if grep -qiE "^(patch:|.*FAILED|.*\.rej)" "$LOG"; then grep -iE "FAILED|\.rej" "$LOG" | head; exit 1; fi
   for m in "$ROOT"/scripts/desktop/modules/*/; do
@@ -43,16 +63,15 @@ do_build() {
 
 do_push() {
   say "push modules to $TABLET"
-  R=$(ls "$ROOT/out/desktop/kernel/modules/lib/modules" | head -1)
+  R=$(ls "$MODDIR" | head -1)
   # The release is always the bare version, so these modules replace those of the kernel
   # on boot_a. Refuse when the source tree carries changes beyond the series (debug patch
   # applied by hand after the stamp was written).
-  SRC="$ROOT/sources/linux-desktop"
   if [ -z "${ALLOW_NONSERIES_PUSH:-}" ] && find "$SRC" -newer "$SRC/.rev" -type f \( -name '*.[ch]' -o -name '*.dts*' \) -print -quit | grep -q .; then
     echo "source tree differs from the patch series (files newer than .rev): not pushing over /usr/lib/modules/$R."
     echo "Rebuild the series (rm $SRC/.rev; kernel-cycle.sh build) or set ALLOW_NONSERIES_PUSH=1."; exit 1
   fi
-  tar -C "$ROOT/out/desktop/kernel/modules/lib/modules" -cf - "$R" | ssh "$TABLET" "sudo sh -ec '
+  tar -C "$MODDIR" -cf - "$R" | ssh "$TABLET" "sudo sh -ec '
     rm -rf /usr/lib/modules/$R.new; mkdir -p /usr/lib/modules/$R.new
     tar -C /usr/lib/modules/$R.new -xf - --strip-components=1 -m
     chown -R 0:0 /usr/lib/modules/$R.new
@@ -116,5 +135,6 @@ cat <<EOF
 == not done by this script (needs the owner's explicit OK each time):
    fastboot ${SERIAL:+-s $SERIAL }reboot bootloader   # from a session entered from Linux
    fastboot ${SERIAL:+-s $SERIAL }flash boot_a $IMG
-   rollback: fastboot flash boot_a $ROOT/out/desktop/ubuntu-boot-power-B3af.img   # B3af (7.3.4-power), its modules stay on the tablet
+   before flashing: keep a copy of the current boot_a (dd it to /var/tmp/boot_a-before-<tag>.bin on the tablet)
+   rollback: that copy (dd back), or fastboot flash boot_a $ROOT/out/desktop/ubuntu-boot-power-B3af.img   # B3af (7.3.4), boot_b safety net
 EOF
